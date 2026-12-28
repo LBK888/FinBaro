@@ -1,0 +1,328 @@
+"""vnpy 引擎：抓日線、跑兩個模型、評分、整理新聞。結果以事件送往介面。"""
+import json
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import vnpy.trader.datafeed as vnpy_datafeed
+from vnpy.event import Event, EventEngine
+from vnpy.trader.constant import Interval
+from vnpy.trader.database import DB_TZ, get_database
+from vnpy.trader.datafeed import get_datafeed
+from vnpy.trader.engine import BaseEngine, MainEngine
+from vnpy.trader.event import EVENT_TIMER
+from vnpy.trader.object import HistoryRequest
+
+from . import HOME, ROOT, forecast, fundamentals, news, oddities, sessions
+from .catalog import Catalog, search_online
+from .datafeed import FreeDatafeed, exchange_of
+from .llm import LocalLLM, Unavailable
+from .store import DEFAULT_WATCH, Store
+from .worker import installed
+
+APP_NAME = "FinBaro"
+EVENT_REPORT = "eFinBaroReport"        # 單一商品預報更新
+EVENT_WATCH = "eFinBaroWatch"          # 關注清單變動
+EVENT_STATUS = "eFinBaroStatus"        # {"busy": bool, "text": str}
+EVENT_NEWS = "eFinBaroNews"            # {"symbol", "items", "digest", "error", "pending"}
+EVENT_FUND = "eFinBaroFund"            # {"symbol", "data", "error"}
+EVENT_ODD = "eFinBaroOdd"              # {"symbol", "cards", "error"}
+EVENT_SEARCH = "eFinBaroSearch"        # {"query", "items"}
+
+REFRESH = 60 * 60          # 每小時確認一次有沒有新的收盤
+YEARS = 5
+HIDE = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
+
+
+class FinBaroEngine(BaseEngine):
+    def __init__(self, main_engine: MainEngine, event_engine: EventEngine):
+        super().__init__(main_engine, event_engine, APP_NAME)
+        vnpy_datafeed.datafeed = FreeDatafeed()
+        self.feed, self.bars_db = get_datafeed(), get_database()
+        self.store = Store()
+        self.catalog = Catalog(self.store)
+        self.llm = LocalLLM()
+        self.io = ThreadPoolExecutor(6, "finbaro-io")
+        self.jobs = ThreadPoolExecutor(1, "finbaro-model")      # 模型一次只跑一輪
+        self.think = ThreadPoolExecutor(1, "finbaro-llm")
+        self.closed = threading.Event()
+        self.worker = None
+        self.tick = 0
+        self.next_refresh = 0.0
+        self.locks: dict[str, threading.Lock] = {}
+        self.reading = set()        # 正在整理新聞的商品
+        self.reports = {s: r for s in self.watch if (r := self.store.get(f"report:{s}"))}
+
+    # 對介面 -----------------------------------------------------------------
+    def start(self):
+        self.event_engine.register(EVENT_TIMER, self._on_timer)
+        self.io.submit(self._guard, self.catalog.refresh)
+        self.io.submit(self._guard, sessions.refresh_tw, self.store)
+        self.refresh()
+
+    @property
+    def watch(self) -> list[str]:
+        return self.store.get("watch", DEFAULT_WATCH)
+
+    def set_watch(self, symbols):
+        self.store.set("watch", symbols)
+        self.put(EVENT_WATCH, symbols)
+
+    def toggle(self, entry):
+        symbols = self.watch
+        if entry["symbol"] in symbols:
+            if len(symbols) > 1:        # 桌面圖示至少要有一項
+                symbols.remove(entry["symbol"])
+        else:
+            self.catalog.remember(entry)
+            symbols.append(entry["symbol"])
+        self.set_watch(symbols)
+
+    def pin(self, symbol):
+        """移到清單第一項，桌面圖示顯示的就是它。"""
+        self.set_watch([symbol] + [s for s in self.watch if s != symbol])
+
+    def report(self, symbol):
+        return self.reports.get(symbol)
+
+    def refresh(self, symbols=None):
+        if symbols is None:
+            self.next_refresh = time.time() + REFRESH
+        self.jobs.submit(self._guard, self._refresh, symbols)
+
+    def search(self, query):
+        found = self.catalog.search(query)
+        if not found and len(query.strip()) >= 2:
+            self.io.submit(self._guard, self._search_online, query, found)
+        return found
+
+    def load_details(self, symbol):
+        """開啟詳細頁才抓新聞與財報，省流量也少打擾免費來源。"""
+        entry = self.catalog.find(symbol)
+        if symbol not in self.reading:
+            self.reading.add(symbol)
+            self.io.submit(self._news, entry)
+        self.io.submit(self._fund, entry)
+        self.io.submit(self._odd, entry)
+
+    def put(self, kind, data):
+        if not self.closed.is_set():
+            self.event_engine.put(Event(kind, data))
+
+    def close(self):
+        self.closed.set()
+        if self.worker:
+            self.worker.terminate()
+        self.llm.close()
+        for pool in (self.io, self.jobs, self.think):
+            pool.shutdown(wait=False, cancel_futures=True)
+
+    # 內部 -------------------------------------------------------------------
+    def log(self, text):
+        self.main_engine.write_log(text, APP_NAME)
+
+    def _guard(self, func, *args):
+        """背景工作失敗只記錄，不讓介面停擺。"""
+        try:
+            return func(*args)
+        except Exception as e:
+            if not self.closed.is_set():
+                self.log(f"{func.__name__} 失敗：{type(e).__name__}: {e}")
+
+    def _on_timer(self, _):
+        self.tick += 1
+        if self.tick % 20 == 0:
+            self.llm.reap()
+        if time.time() > self.next_refresh:
+            self.refresh()
+
+    def _search_online(self, query, found):
+        try:
+            found = search_online(query)
+        finally:
+            self.put(EVENT_SEARCH, dict(query=query, items=found))
+
+    def bars(self, symbol) -> tuple[list[float], list[str]]:
+        """取最新日線並存進 vnpy 資料庫。斷網時用已存的資料。"""
+        exchange, start = exchange_of(symbol), datetime.now(DB_TZ) - timedelta(days=YEARS * 365 + 2)
+        try:
+            rows = self.feed.query_bar_history(
+                HistoryRequest(symbol=symbol, exchange=exchange, start=start, interval=Interval.DAILY), self.log)
+            if rows:
+                closes, dates = [b.close_price for b in rows], [b.datetime.date().isoformat() for b in rows]
+                self.store.set(f"info:{symbol}", self.feed.info[symbol])
+                self.bars_db.save_bar_data(rows)      # 會改寫物件內容，所以先取出收盤
+                return closes, dates
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            self.log(f"{symbol} 日線更新失敗，改用已存資料：{e}")
+        rows = self.bars_db.load_bar_data(symbol, exchange, Interval.DAILY, start, datetime.now(DB_TZ))
+        return [b.close_price for b in rows], [b.datetime.date().isoformat() for b in rows]
+
+    def _refresh(self, symbols):
+        symbols = list(symbols or self.watch)
+        self.put(EVENT_STATUS, dict(busy=True, text="更新收盤資料"))
+        text = ""
+        try:
+            data = dict(zip(symbols, self.io.map(self.bars, symbols)))
+            holidays = self.store.get("holidays.tw", [])
+            waiting, jobs, models = {}, [], installed()
+            for symbol, (closes, dates) in data.items():
+                entry = self.catalog.find(symbol)
+                if len(closes) < forecast.MIN_CONTEXT:
+                    self._fail(entry, "上市時間太短，資料還不足以預報" if closes else "目前抓不到這個商品的資料")
+                    continue
+                done = self.store.forecasts(symbol)
+                horizon = forecast.steps_for(entry["market"])[-1]
+                missing = [i for i in forecast.needed_origins(len(closes), entry["market"])
+                           if any((m, dates[i]) not in done for m in models)]
+                waiting[symbol] = (entry, closes, dates)
+                jobs += [dict(id=f"{symbol}|{dates[i]}", horizon=horizon,
+                              values=closes[max(0, i + 1 - forecast.CONTEXT):i + 1]) for i in missing]
+            if jobs:
+                self.put(EVENT_STATUS, dict(busy=True, text="模型預報中"))
+                for model, paths in self._run_models(jobs).items():
+                    rows = {}
+                    for key, path in paths.items():
+                        symbol, origin = key.rsplit("|", 1)
+                        rows.setdefault(symbol, []).append((model, origin, path))
+                    for symbol, r in rows.items():
+                        self.store.save_forecasts(symbol, r)
+            for symbol, (entry, closes, dates) in waiting.items():
+                try:
+                    report = forecast.build_report(entry, closes, dates, self.store.forecasts(symbol), holidays)
+                except ValueError as e:
+                    self._fail(entry, str(e))
+                    continue
+                self.reports[symbol] = report
+                self.store.set(f"report:{symbol}", report)
+                self.put(EVENT_REPORT, report)
+        except Exception as e:
+            text = "更新失敗，稍後會自動再試"
+            self.next_refresh = min(self.next_refresh, time.time() + 300)
+            self.log(f"更新失敗：{type(e).__name__}: {e}")
+            for symbol in symbols:
+                self._fail(self.catalog.find(symbol), "這次預報沒有完成，稍後會自動再試")
+        finally:
+            self.put(EVENT_STATUS, dict(busy=False, text=text))
+
+    def _fail(self, entry, reason):
+        # 有舊預報就保留，比空白有用
+        if entry["symbol"] not in self.reports:
+            self.put(EVENT_REPORT, dict(entry=entry, error=reason))
+
+    def _run_models(self, jobs) -> dict:
+        with tempfile.TemporaryDirectory(dir=HOME / ".vntrader") as folder:
+            source, target, log = (Path(folder) / n for n in ("in.json", "out.json", "log.txt"))
+            source.write_text(json.dumps(jobs), encoding="utf8")
+            with log.open("wb") as err:
+                self.worker = subprocess.Popen([sys.executable, "-m", "finbaro.worker", str(source), str(target)],
+                                               cwd=ROOT, stdout=err, stderr=err, creationflags=HIDE)
+                code = self.worker.wait(timeout=1800)
+            self.worker = None
+            if code:
+                raise RuntimeError("模型執行失敗：" + log.read_text("utf8", "replace")[-600:])
+            return json.loads(target.read_text("utf8"))
+
+    def _news(self, entry):
+        symbol = entry["symbol"]
+        try:
+            items = self.store.get(f"news:{symbol}", max_age=1800)
+            if items is None:
+                items = news.fetch(entry)
+                self.store.set(f"news:{symbol}", items)
+            if not items:
+                self.reading.discard(symbol)
+                self.put(EVENT_NEWS, dict(symbol=symbol, items=[], digest=None))
+                return
+            key = f"digest:{symbol}:{news.digest_key(items)}"
+            digest = self.store.get(key)
+            # 先給規則整理，LLM 完成後替換
+            self.put(EVENT_NEWS, dict(symbol=symbol, items=items, digest=digest or news.rule_digest(items), pending=not digest))
+            if digest:
+                self.reading.discard(symbol)
+            else:
+                self.think.submit(self._digest, entry, items, key)
+        except Exception as e:
+            self.reading.discard(symbol)
+            self.log(f"{symbol} 新聞失敗：{type(e).__name__}: {e}")
+            old = self.store.get(f"news:{symbol}", [])
+            self.put(EVENT_NEWS, dict(symbol=symbol, items=old, digest=news.rule_digest(old) if old else None,
+                                      error="新聞來源暫時連不上"))
+
+    def _digest(self, entry, items, key):
+        digest = news.rule_digest(items)
+        try:
+            digest = self.llm.digest(entry, items)
+            self.store.set(key, digest)
+        except (Unavailable, ValueError, KeyError) as e:
+            self.log(f"{entry['symbol']} 新聞改用規則整理：{e}")
+        finally:
+            self.reading.discard(entry["symbol"])
+            self.put(EVENT_NEWS, dict(symbol=entry["symbol"], items=items, digest=digest))
+
+    def _fund(self, entry):
+        symbol = entry["symbol"]
+        try:
+            rows = self._loaded(symbol)
+            closes, dates = [b.close_price for b in rows], [b.datetime.date().isoformat() for b in rows]
+            info = self.store.get(f"info:{symbol}")         # 必須在價格載入之後讀
+            if len(closes) < 2:
+                raise ValueError("沒有價格資料")
+            if entry["kind"] == "stock":
+                raw = self.store.get(f"fund:{symbol}", max_age=86400)
+                if raw is None:
+                    raw = fundamentals.fetch(symbol)
+                    self.store.set(f"fund:{symbol}", raw)
+                data = fundamentals.analyse(raw, closes[-1], info["currency"] if info else "")
+                if data:
+                    return self.put(EVENT_FUND, dict(symbol=symbol, data=data))
+            data = fundamentals.profile(closes, dates, info["dividends"] if info else None, entry["kind"])
+            self.put(EVENT_FUND, dict(symbol=symbol, data=data))
+        except Exception as e:
+            self.log(f"{symbol} 財報失敗：{type(e).__name__}: {e}")
+            self.put(EVENT_FUND, dict(symbol=symbol, data=None, error="暫時取不到資料"))
+
+    def _loaded(self, symbol) -> list:
+        """確保價格與配息都已在本機再讀取。六小時內抓過就不再抓，同時要求同一商品時只抓一次。"""
+        with self.locks.setdefault(symbol, threading.Lock()):
+            if self.store.get(f"info:{symbol}", max_age=6 * 3600) is None:
+                self.bars(symbol)
+        return self.bars_db.load_bar_data(symbol, exchange_of(symbol), Interval.DAILY,
+                                          datetime.now(DB_TZ) - timedelta(days=YEARS * 365), datetime.now(DB_TZ))
+
+    def _series(self, symbol) -> oddities.Series:
+        rows = self._loaded(symbol)
+        return oddities.Series([b.datetime.date().isoformat() for b in rows], [b.open_price for b in rows],
+                               [b.close_price for b in rows])
+
+    def _odd(self, entry):
+        symbol = entry["symbol"]
+        try:
+            series = self._series(symbol)
+            if len(series.closes) < 130:
+                self.put(EVENT_ODD, dict(symbol=symbol, cards=[], error="歷史資料不到半年，還看不出規律"))
+                return
+            stamp = f"odd:{symbol}:{series.dates[-1]}"
+            cards = self.store.get(stamp, max_age=86400)
+            if cards is None:
+                names = [s for s in dict.fromkeys(oddities.DRIVERS + self.watch) if s != symbol]
+                others = {}
+                # 另開執行緒池，避免在同一個池內互等
+                with ThreadPoolExecutor(4) as pool:
+                    for s, job in [(s, pool.submit(self._series, s)) for s in names]:
+                        try:
+                            others[self.catalog.find(s)["name"]] = job.result()
+                        except Exception as e:
+                            self.log(f"{s} 無法用於比對：{e}")
+                info = self.store.get(f"info:{symbol}") or {}
+                cards = oddities.analyse(entry, series, others, info.get("dividends", []))
+                self.store.set(stamp, cards)
+            self.put(EVENT_ODD, dict(symbol=symbol, cards=cards))
+        except Exception as e:
+            self.log(f"{symbol} 異象分析失敗：{type(e).__name__}: {e}")
+            self.put(EVENT_ODD, dict(symbol=symbol, cards=[], error="暫時算不出來"))

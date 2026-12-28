@@ -1,0 +1,29 @@
+# 環境與快取
+.venv/
+.uv-cache/
+.hf/
+__pycache__/
+*.part
+
+# 使用者資料與本機設定
+.vntrader/
+finbaro.local.json
+
+# 模型權重。TimesFM 的授權禁止轉散布
+models/
+
+# 早期回測實驗，只留在本機
+data/
+results/
+/BACKTEST.md
+/MARKETS.md
+/requirements.lock
+/backtest.py
+/download_taiex.py
+/evaluate.py
+/markets_*
+/report.py
+/report_template.html
+/run.py
+/Short vid/
+/data-science-shorts*
