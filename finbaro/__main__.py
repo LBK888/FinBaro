@@ -43,14 +43,14 @@ ABOUT = """每天收盤後，用最多 10 種策略預報走勢。每個期間�
 
 class Bridge(QObject):
     """把 vnpy 事件執行緒的訊息安全地送回介面執行緒。"""
-    report, watch, status, news, fund, odd, search, bars, quote, live, model = (Signal(object) for _ in range(11))
+    report, watch, status, news, fund, odd, search, bars, past, quote, live, model = (Signal(object) for _ in range(12))
 
     def __init__(self, events):
         super().__init__()
         for kind, signal in ((core.EVENT_REPORT, self.report), (core.EVENT_WATCH, self.watch),
                              (core.EVENT_STATUS, self.status), (core.EVENT_NEWS, self.news),
                              (core.EVENT_FUND, self.fund), (core.EVENT_ODD, self.odd), (core.EVENT_SEARCH, self.search),
-                             (core.EVENT_BARS, self.bars), (core.EVENT_QUOTE, self.quote), (core.EVENT_LIVE, self.live),
+                             (core.EVENT_BARS, self.bars), (core.EVENT_PAST, self.past), (core.EVENT_QUOTE, self.quote), (core.EVENT_LIVE, self.live),
                              (core.EVENT_MODEL, self.model)):
             events.register(kind, lambda e, s=signal: s.emit(e.data))
 
@@ -109,6 +109,7 @@ class Shell:
         b.odd.connect(self.window.show_odd)
         b.search.connect(self.window.search_results)
         b.bars.connect(self.window.show_bars)
+        b.past.connect(self.window.show_past)
         b.quote.connect(self.window.show_quote)
         b.live.connect(self.window.set_live)
         b.model.connect(self.on_model)

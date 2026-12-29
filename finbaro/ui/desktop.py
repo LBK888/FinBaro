@@ -252,7 +252,7 @@ class Peek(Floating):
         if report and "horizons" in report and 0 <= column < 6:
             h = report["horizons"][column]
             QToolTip.showText(e.globalPosition().toPoint(), f'{report["entry"]["name"]} {labels(report)[column]}（{theme.short_date(h["target"])}）：{theme.KIND_NAME[h["kind"]]} {theme.percent(h["change"])}\n'
-                              f'{FULL_NAME[h["model"]]}，近 {len(h["trials"])} 次準確率 {theme.accuracy(h)}', self)
+                              f'{FULL_NAME[h["model"]]}，準確率 {theme.accuracy(h)}，近 {len(h["trials"])} 次方向對 {h["hits"]} 次', self)
         else:
             QToolTip.hideText()
 

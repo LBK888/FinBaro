@@ -11,6 +11,9 @@ from ..forecast import MODEL_NAME
 from . import theme
 
 HISTORY = (30, 30, 30, 45, 90, 160)        # 期間越長，往回看的歷史越多
+PAST = (("高標", "#A9B4C1", Qt.PenStyle.DashLine, 1.3), ("平均", "#566273", Qt.PenStyle.SolidLine, 1.7),
+        ("低標", "#A9B4C1", Qt.PenStyle.SolidLine, 1.3),         # 過往預測的三條線
+        ("價格不變", "#8A4FC4", Qt.PenStyle.DotLine, 1.8))       # 對照：直接拿當時的價格當預測
 AHEAD = 10                                  # 期間再短也至少畫出未來 10 天
 
 
@@ -66,7 +69,7 @@ class ForecastChart(QWidget):
         self.setMinimumHeight(260)
         self.setMouseTracking(True)
         self.report, self.index, self.cursor_x = None, 0, None
-        self.daily, self.quote, self.mode = [], None, "line"
+        self.daily, self.quote, self.mode, self.past = [], None, "line", []
         self.count, self.back, self.drag = None, 0, None
         self.cache = {}
 
@@ -74,7 +77,7 @@ class ForecastChart(QWidget):
     def show_report(self, report, index):
         if not self.report or self.report["entry"]["symbol"] != report["entry"]["symbol"]:
             self.count, self.back, self.quote = None, 0, None
-            self.daily = []
+            self.daily, self.past = [], []
         self.report, self.index = report, index
         if not self.daily:          # 完整日線載入前先用報告附的收盤
             h = report["history"]
@@ -84,6 +87,11 @@ class ForecastChart(QWidget):
 
     def show_bars(self, bars):
         self.daily, self.cache = [tuple(b) for b in bars], {}
+        self.update()
+
+    def show_past(self, past):
+        """六個期間各一組 [(目標日, 高標, 平均, 低標)]。"""
+        self.past = past
         self.update()
 
     def show_quote(self, quote):
@@ -168,6 +176,10 @@ class ForecastChart(QWidget):
         values = highs + lows + [v for m, path in paths.items() for q in path for v in (q if m == main else q[1:2])]
         if now:
             values += [now[4]]
+        old = {d: v for d, *v in self.past[self.index]} if line and self.past else {}
+        # 畫面上第幾天: (高標, 平均, 低標, 價格不變)
+        old = {i: (*old[b[0]], every[begin + i - h["step"]][4]) for i, b in enumerate(bars) if b[0] in old and begin + i >= h["step"]}
+        values += [v for row in old.values() for v in row]
         averages = []
         if not line:
             closes = [b[4] for b in every]
@@ -179,7 +191,8 @@ class ForecastChart(QWidget):
         pad = (high - low or last * .01) * .08
         low, high = low - pad, high + pad
         volume = not line and any(b[5] for b in bars)
-        whole = QRectF(self.LEFT, self.TOP, self.width() - self.LEFT - self.RIGHT, self.height() - self.TOP - self.BOTTOM)
+        top = self.TOP + (18 if old else 0)         # 過往預測的圖例有兩行
+        whole = QRectF(self.LEFT, top, self.width() - self.LEFT - self.RIGHT, self.height() - top - self.BOTTOM)
         area = QRectF(whole.x(), whole.y(), whole.width(), whole.height() * (.74 if volume else 1))
         n = len(bars)
         # 預報段至少占四成寬度，才放得下逐日的點
@@ -199,6 +212,11 @@ class ForecastChart(QWidget):
         self._axes(p, area, whole, x, y, low, high, bars, n, edge if ahead else None)
         up, down = theme.rise(), theme.fall()
         if line:
+            for k in (0, 2, 1, 3):      # 對照線幾乎與平均重疊，點線畫在上面兩條都看得到
+                _name, color, style, width = PAST[k]
+                self._curve(p, [(x(i), y(v[k])) for i, v in old.items()], color, width, style)
+            if old:
+                self._past_legend(p, h["step"])
             for rising, color in ((True, up), (False, down)):
                 pieces = [QLineF(x(i - 1), y(bars[i - 1][4]), x(i), y(bars[i][4])) for i in range(1, n)
                           if (bars[i][4] >= bars[i - 1][4]) == rising]
@@ -220,7 +238,7 @@ class ForecastChart(QWidget):
             p.setBrush(QColor(up if now[4] >= last else down))
             p.drawEllipse(at, 6, 6)
         if self.cursor_x is not None and area.x() <= self.cursor_x <= area.right() and not self.drag:
-            self._readout(p, area, whole, x, y, bars, every, begin, r["targets"][:step], paths.get(main), n, last)
+            self._readout(p, area, whole, x, y, bars, every, begin, r["targets"][:step], paths.get(main), n, last, old)
 
     def _axes(self, p, area, whole, x, y, low, high, bars, n, edge):
         p.setFont(theme.font(11))
@@ -262,8 +280,8 @@ class ForecastChart(QWidget):
             p.drawText(QRectF(at, whole.bottom() + 24, 60, 16), Qt.AlignmentFlag.AlignHCenter, theme.percent(change))
 
     @staticmethod
-    def _curve(p, points, color, width=1.4):
-        p.setPen(QPen(QColor(color), width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    def _curve(p, points, color, width=1.4, style=Qt.PenStyle.SolidLine):
+        p.setPen(QPen(QColor(color), width, style, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawPolyline(QPolygonF([QPointF(*q) for q in points]))
 
@@ -300,6 +318,18 @@ class ForecastChart(QWidget):
             p.drawText(QPointF(at, 14), text)
             at += p.fontMetrics().horizontalAdvance(text) + 12
 
+    def _past_legend(self, p, step):
+        at = self.LEFT
+        p.setFont(theme.font(11))
+        for text, color, style, width in PAST:
+            p.setPen(QPen(QColor(color), width, style))
+            p.drawLine(QPointF(at, 10), QPointF(at + 20, 10))
+            p.setPen(QColor(theme.MUTED))
+            p.drawText(QPointF(at + 25, 14), text)
+            at += p.fontMetrics().horizontalAdvance(text) + 37
+        p.drawText(QPointF(at, 14), f"都以 {step} 天前的資料預測")
+        p.drawText(QPointF(self.LEFT, 32), "高、低標是當天誤差排前 25%、後 25% 的策略。灰線落後，是因為預測接近當時的價格。")
+
     def _forecast(self, p, area, x, y, edge, n, paths, main, h, dots, targets):
         """採用的策略畫成彩色線與 80% 區間，其他候選是灰線。超過所選期間的點是空心。"""
         step = h["step"]
@@ -334,7 +364,7 @@ class ForecastChart(QWidget):
         p.setFont(theme.font(12, QFont.Weight.DemiBold))
         p.drawText(QRectF(area.right() + 12, middle - half, self.RIGHT - 14, 2 * half), Qt.AlignmentFlag.AlignVCenter, "\n".join(lines))
 
-    def _readout(self, p, area, whole, x, y, bars, every, begin, targets, fan, n, last):
+    def _readout(self, p, area, whole, x, y, bars, every, begin, targets, fan, n, last, old):
         i = min(range(n + len(targets)), key=lambda j: abs(x(j) - self.cursor_x))
         if i < n:
             d, o, h, l, c, v = bars[i]
@@ -344,6 +374,9 @@ class ForecastChart(QWidget):
             if self.mode != "line":
                 lines += [f"開 {theme.price(o)}  高 {theme.price(h)}", f"低 {theme.price(l)}  收 {theme.price(c)}"]
                 lines += [f"量 {theme.amount(v)}"] if v else []
+            if i in old:
+                lines += [f"平均預測 {theme.price(old[i][1])}", f"高標 {theme.price(old[i][0])}  低標 {theme.price(old[i][2])}",
+                          f"價格不變 {theme.price(old[i][3])}"]
         else:
             low, value, high = fan[i - n + 1]
             lines = [f"{targets[i - n].replace('-', '/')} 預報", f"{theme.price(value)}  {theme.percent(value / last - 1)}", f"{theme.price(low)} – {theme.price(high)}"]
