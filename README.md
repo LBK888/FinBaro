@@ -4,6 +4,10 @@
 
 預報常會出錯，請當作參考，不是投資建議。
 
+**使用前強烈建議先看影片，了解時間性預測的原理：<https://youtu.be/_ttWMKTX-68>**
+
+[![觀看影片：畫面上寫著「準確率 80%」，實際呢？](https://i.ytimg.com/vi/_ttWMKTX-68/hqdefault.jpg)](https://youtu.be/_ttWMKTX-68)
+
 ![桌面圖示與展開的關注清單](docs/desktop.png)
 
 ## 下載
