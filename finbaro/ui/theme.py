@@ -5,6 +5,8 @@
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
 
+from ..forecast import MIN_PERIODS, MIN_TRIALS
+
 INK, MUTED, FAINT = "#1A2433", "#5A6779", "#8793A4"
 PAGE, CARD, LINE, HOVER = "#F3F6FA", "#FFFFFF", "#E1E7EF", "#EAF0F8"
 WARM, COOL, ACCENT = "#B85C00", "#1F63C6", "#2F55D4"
@@ -47,9 +49,23 @@ def amount(v) -> str:
     return f"{v / 1e12:,.2f} 兆" if abs(v) >= 1e12 else f"{v / 1e8:,.{0 if abs(v) >= 1e10 else 1}f} 億" if abs(v) >= 1e8 else f"{v / 1e4:,.0f} 萬" if abs(v) >= 1e4 else f"{v:,.0f}"
 
 
-def accuracy(horizon) -> str:
-    """100% 減去近 5 次預報的平均誤差。只看價格差多少，與漲跌方向是否猜對無關。"""
-    return f"{max(0.0, 1 - horizon['error']):.1%}" if horizon["trials"] else "尚無"
+def verdict(h) -> str:
+    """和直接猜「價格不變」相比。沒有贏過就不給數字，免得看起來很準。"""
+    if h["skill"] is None:
+        return "成績不足"
+    if h["count"] < MIN_PERIODS * h["step"]:
+        return "樣本太少"
+    better = round(h["skill"] * 100)
+    return f"比不變準 {better}%" if better > 0 else "參考價值低"
+
+
+def record(h) -> str:
+    return f'近一年 {h["count"]} 次預測，方向對 {h["right"]:.0%}' if h["skill"] is not None else f"滿 {MIN_TRIALS} 天才有成績，正在背景補算"
+
+
+def spaced(name) -> str:
+    """接在中文後面的英文名稱前要空一格。"""
+    return f" {name}" if name[0].isascii() else name
 
 
 def tone(value) -> str:

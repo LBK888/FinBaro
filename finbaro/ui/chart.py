@@ -7,7 +7,7 @@ from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
 
 from ..classic import marks_for
-from ..forecast import MODEL_NAME
+from ..forecast import MODEL_NAME, MODELS
 from . import theme
 
 HISTORY = (30, 30, 30, 45, 90, 160)        # 期間越長，往回看的歷史越多
@@ -169,7 +169,7 @@ class ForecastChart(QWidget):
         bars, ahead = every[begin:end], self.back == 0       # 往前拖曳時不畫預報
         last, main = r["close"], h["model"]
         step = min(max(h["step"], AHEAD), len(r["paths"][main])) if ahead else 0     # 畫到第幾天，可能比所選期間長
-        paths = {m: [[last] * 3] + [[last * v for v in q] for q in path[:step]] for m, path in r["paths"].items()} if ahead else {}
+        paths = {m: [[last] * 3] + [[last * v for v in q] for q in path[:step]] for m, path in r["paths"].items() if m in (main, *MODELS)} if ahead else {}
         now = self.today() if line and ahead else None
         highs = [b[4] if line else b[2] for b in bars]
         lows = [b[4] if line else b[3] for b in bars]

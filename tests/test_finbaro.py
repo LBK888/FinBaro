@@ -35,6 +35,11 @@ def path(value, n=63):
     return [[value * .9, value, value * 1.1]] * n
 
 
+def origins(n, market="TW"):
+    """最新一天，以及評分用到的近一年。"""
+    return [n - 1, *forecast.past_origins(n, market)]
+
+
 class Prices(unittest.TestCase):
     def chart(self, close, now_offset):
         """12/28 台北 09:00 開盤的一根，交易時段到 13:30。"""
@@ -91,33 +96,72 @@ class Scoring(unittest.TestCase):
 
     def both(self, first, second):
         out = {}
-        for i in forecast.needed_origins(700, "TW"):
+        for i in origins(700):
             out[("timesfm", self.dates[i])], out[("chronos", self.dates[i])] = path(first), path(second)
         return out
 
-    def test_origins_do_not_overlap_and_cover_five_trials(self):
-        self.assertEqual(forecast.trial_offsets(21), [21, 42, 63, 84, 105])
-        self.assertIn(699 - 315, forecast.needed_origins(700, "TW"))
+    def score(self, made, models, step, single=True, closes=None):
+        return forecast.score(closes or self.closes, self.dates, made, models, step, "TW", single)
 
-    def test_scores_only_use_matured_targets(self):
-        for step in forecast.STEPS:
-            trials = forecast.score(self.closes, self.dates, self.both(1.01, .99), "timesfm", step)
-            self.assertEqual(len(trials), 5)
-            self.assertEqual(trials[0]["target"], self.dates[-1])
+    def test_short_periods_take_the_smallest_error_and_long_ones_the_mean(self):
+        report = forecast.build_report(self.entry, self.closes, self.dates, self.both(1.001, 1.2))
+        self.assertEqual([h["model"] for h in report["horizons"]], ["timesfm"] * 3 + ["mean"] * 3)
+        for h in report["horizons"][3:]:
+            self.assertAlmostEqual(h["change"], (1.001 + 1.2) / 2 - 1)
+        self.assertTrue(all(h["total"] == 2 for h in report["horizons"]))
 
-    def test_direction_wins_then_error(self):
-        report = forecast.build_report(self.entry, self.closes, self.dates, self.both(1.01, .999))
-        self.assertTrue(all(h["model"] == "timesfm" and h["hits"] == 5 and h["agree"] == 1 and h["total"] == 2 for h in report["horizons"]))
-        report = forecast.build_report(self.entry, self.closes, self.dates, self.both(1.5, 1.001))
-        self.assertTrue(all(h["model"] == "chronos" and h["agree"] == 2 for h in report["horizons"]))
+    def test_error_beats_direction(self):
+        """方向全對但差很多的，輸給方向全錯但差很少的。"""
+        report = forecast.build_report(self.entry, self.closes, self.dates, self.both(1.5, .999))
+        h = report["horizons"][0]
+        self.assertEqual((h["model"], h["agree"]), ("chronos", 1))
+        self.assertAlmostEqual(h["right"], 59 / 249)        # 成績滿 60 天以前先用平均，那段方向是對的
 
-    def test_each_horizon_chooses_its_own_model(self):
-        made = self.both(1.01, .99)
-        for off in forecast.trial_offsets(63):
-            key = self.dates[699 - off]
-            made[("timesfm", key)], made[("chronos", key)] = path(.9), path(1.05)
-        chosen = [h["model"] for h in forecast.build_report(self.entry, self.closes, self.dates, made)["horizons"]]
-        self.assertEqual((chosen[0], chosen[-1]), ("timesfm", "chronos"))
+    def test_skill_compares_with_an_unchanged_price(self):
+        s = self.score(self.both(1.0, 1.0), ["timesfm", "chronos"], 5)
+        self.assertAlmostEqual(s["skill"], 0)
+        self.assertEqual(s["right"], 0)
+        made = {("holt", self.dates[i]): [[1, 1 + (self.closes[min(i + s, 699)] / self.closes[i] - 1) / 2, 2] for s in range(1, 64)]
+                for i in origins(700)}
+        s = self.score(made, ["holt"], 5)           # 每次都猜中一半的漲幅
+        self.assertAlmostEqual(s["skill"], .5)
+        self.assertAlmostEqual(s["naive"], 2 * s["error"])
+        self.assertEqual((s["right"], s["count"]), (1, forecast.past_days("TW") + 1 - 2 * 5))
+
+    def test_luck_among_many_strategies_is_not_reported_as_skill(self):
+        """十種亂猜的策略，事後挑最好的看起來會贏，逐日模擬就不會。"""
+        rng, gap = np.random.default_rng(0), []
+        for _ in range(12):
+            closes = (100 * np.exp(np.cumsum(rng.normal(0, .01, 700)))).tolist()
+            made = {(m, self.dates[i]): path(1 + rng.normal(0, .003)) for m in forecast.MODELS for i in origins(700)}
+            honest = self.score(made, list(forecast.MODELS), 1, closes=closes)["skill"]
+            best = max(self.score(made, [m], 1, closes=closes)["skill"] for m in forecast.MODELS)
+            gap.append((honest, best))
+        honest, best = np.mean(gap, 0)
+        self.assertLess(honest, 0)
+        self.assertLess(honest, best - .01)
+
+    def test_choice_never_sees_the_future(self):
+        """把最後幾天的結果改掉，只能影響還沒到期的那幾天，之前的選擇不變。"""
+        made, step = self.both(1.0005, 1.002), 5
+        seen = []
+        for closes in (self.closes, self.closes[:-1] + [500.0]):
+            seen.append(self.score(made, ["timesfm", "chronos"], step, closes=closes))
+        n = seen[0]["count"]
+        jump = abs(500 / self.closes[-6] - 1)        # 只有最後一筆的實際漲跌變了，選的策略沒變
+        self.assertAlmostEqual((seen[1]["naive"] - seen[0]["naive"]) * n, jump - (self.closes[-1] / self.closes[-6] - 1))
+        self.assertAlmostEqual((seen[1]["error"] - seen[0]["error"]) * n, abs(500 / self.closes[-6] - 1.0005) - abs(self.closes[-1] / self.closes[-6] - 1.0005))
+
+    def test_too_little_history_gives_no_score(self):
+        for made in ({k: v for k, v in self.both(1.01, .99).items() if k[1] >= self.dates[-50]}, {k: v for k, v in self.both(1.01, .99).items() if k[1] == self.dates[-1]}):
+            report = forecast.build_report(self.entry, self.closes, self.dates, made)
+            self.assertTrue(all(h["model"] == "mean" and h["skill"] is None for h in report["horizons"]))
+
+    def test_strategy_with_a_short_record_is_not_chosen(self):
+        made = self.both(1.02, 1.02)
+        made |= {("holt", self.dates[i]): path(1.0005) for i in range(620, 700)}        # 最準，但只有 80 天，不到別人的一半
+        report = forecast.build_report(self.entry, self.closes, self.dates, made)
+        self.assertNotEqual(report["horizons"][0]["model"], "holt")
 
     def test_near_days_are_named_by_the_calendar(self):
         from datetime import datetime, timedelta, timezone
@@ -144,16 +188,13 @@ class Scoring(unittest.TestCase):
         self.assertEqual(day, dates[95])
         self.assertEqual([round(v, 6) for v in (high, mean, low)], [98, 100.6, 96])
 
-    def test_past_origins_need_little_work_each_day(self):
-        d = days(701)
-        for market in ("TW", "7D"):
-            today, tomorrow = ([dates[i] for i in forecast.past_origins(dates, market)] for dates in (d[:-1], d))
-            self.assertEqual((today[0], tomorrow[0]), (d[-3], d[-2]))
-            self.assertEqual(today[:forecast.PAST_DAYS], d[-3:-3 - forecast.PAST_DAYS:-1])
-            self.assertEqual(sorted(today, reverse=True), today)
-            self.assertLessEqual(len(set(tomorrow) - set(today)), 1)
-            self.assertLess(len(today), 100)
-        self.assertEqual(forecast.past_origins(d[:40], "TW"), [])
+    def test_past_origins_cover_a_year_and_grow_one_a_day(self):
+        for market, year in (("TW", 250), ("7D", 365)):
+            today, tomorrow = (set(forecast.past_origins(n, market)) for n in (700, 701))
+            self.assertEqual((len(today), max(today), min(today)), (year, 698, 699 - year))
+            self.assertEqual(tomorrow - today, {699})
+            self.assertGreaterEqual(year, 160 + forecast.steps_for(market)[-1])       # 走勢圖最長的 160 天也夠用
+        self.assertEqual(len(forecast.past_origins(40, "TW")), 0)
 
     def test_works_with_one_model(self):
         made = {k: v for k, v in self.both(1.01, .99).items() if k[0] == "chronos"}
@@ -162,8 +203,8 @@ class Scoring(unittest.TestCase):
 
     def test_strategy_without_a_live_forecast_is_not_chosen(self):
         """「＋相關市場」要等各市場收盤才有最新預報，在那之前就算歷史較準也不能採用。"""
-        made = self.both(.99, .98)
-        made |= {("lstm+", self.dates[i]): path(1.01) for i in forecast.needed_origins(700, "TW")}
+        made = self.both(1.02, 1.03)
+        made |= {("lstm+", self.dates[i]): path(1.0005) for i in origins(700)}
         pick = lambda: forecast.build_report(self.entry, self.closes, self.dates, made)["horizons"][0]["model"]
         self.assertEqual(pick(), "lstm+")
         del made[("lstm+", self.dates[-1])]
@@ -225,6 +266,73 @@ class Worker(unittest.TestCase):
         self.assertEqual(clean([[-40, 125, 190]] * 2, 100, 2), [[.01, 1.25, 1.9]] * 2)
         self.assertIsNone(clean([[-40, -5, 190]] * 2, 100, 2))
         self.assertIsNone(clean([[1, float("nan"), 2]] * 2, 100, 2))
+
+
+class Filling(unittest.TestCase):
+    """背景補算近一年的預測。模型與行情都用假的。"""
+
+    def engine(self, watch, n=200):
+        from types import SimpleNamespace
+        from finbaro.engine import FinBaroEngine
+        e = FinBaroEngine.__new__(FinBaroEngine)
+        d = days(n)
+        rows = [SimpleNamespace(datetime=datetime.fromisoformat(day), close_price=100.0 + i % 9) for i, day in enumerate(d)]
+        e.store, e.tried, e.studied, e.filling = Store(":memory:"), set(), None, False
+        e.store.set("watch", watch)
+        e.catalog = SimpleNamespace(find=lambda s: item(s, s, s, "index", "TW"))
+        e.closed = SimpleNamespace(is_set=lambda: False)
+        for s in "ABC":
+            e.store.save_forecasts(s, [(m, d[-1], path(1.01)) for m in ("holt", "esn")])
+        e.reports = {s: dict(date=d[-1], partners=[]) for s in "ABC"}
+        e._loaded, e._markets = lambda s, age=0: rows, lambda data: {}
+        e.sent, e.queue, e.asked = [], [], []
+        e.put = lambda kind, data: e.sent.append((kind, data))
+        e.jobs = SimpleNamespace(submit=lambda guard, f, *a: e.queue.append(f))
+
+        def run(jobs):
+            e.asked.append((jobs[0]["id"][0], len(jobs)))
+            return {m: {j["id"]: path(1.01) for j in jobs} for m in ("holt", "esn")}
+        e._run_models = run
+        return e, d
+
+    def test_opened_symbol_first_then_the_watch_list(self):
+        from finbaro import engine as core
+        with mock.patch.object(core, "available", lambda: ["holt", "esn"]):
+            e, d = self.engine(["A", "B", "Z"])        # Z 還沒有最新預報，先不補
+            e.fill()
+            e.queue.pop()()
+            e.studied = "C"             # 補到一半打開別的商品
+            e.fill()
+            self.assertEqual(len(e.queue), 1)       # 不重複排隊
+            while e.queue:
+                e.queue.pop()()
+            self.assertEqual(e.asked, [("A", 50), ("C", 50), ("C", 50), ("C", 36), ("A", 50), ("A", 36), ("B", 50), ("B", 50), ("B", 36)])
+            self.assertEqual(len(e.store.forecasts("A")), 2 * (200 - 63))
+            reports = [data for kind, data in e.sent if kind == core.EVENT_REPORT]
+            self.assertEqual(len(reports), 9)       # 每補一批就更新成績
+            e.fill()
+            e.queue.pop()()
+            self.assertEqual((len(e.asked), e.queue), (9, []))         # 補完就停
+
+    def test_scores_are_updated_while_filling(self):
+        from finbaro import engine as core
+        with mock.patch.object(core, "available", lambda: ["holt", "esn"]):
+            e, d = self.engine(["A"])
+            e.fill()
+            while e.queue:
+                e.queue.pop()()
+            counts = [data["horizons"][0]["count"] for kind, data in e.sent if kind == core.EVENT_REPORT]
+            self.assertEqual(counts, [50, 100, 136])
+            self.assertIsNotNone(e.reports["A"]["horizons"][0]["skill"])
+
+    def test_a_strategy_that_cannot_run_is_not_retried(self):
+        from finbaro import engine as core
+        with mock.patch.object(core, "available", lambda: ["holt", "esn", "rnn"]):       # rnn 一直沒有結果
+            e, d = self.engine(["A"])
+            e.fill()
+            while e.queue:
+                e.queue.pop()()
+            self.assertEqual(len(e.asked), 3)
 
 
 class Weights(unittest.TestCase):
@@ -625,16 +733,34 @@ class Interface(unittest.TestCase):
         self.assertEqual([theme.points(*v) for v in ((123.4, 28000), (-1234.5, 28000), (-1.5, 200), (.012, .5), (-.001, 200), (0, 200))],
                          ["+123", "-1,234", "-1.50", "+0.0120", "0.00", "0.00"])
 
-    def test_accuracy_is_one_minus_the_average_error(self):
+    def test_verdict_only_praises_what_beats_an_unchanged_price(self):
         from finbaro.ui import theme
-        self.assertEqual(theme.accuracy(dict(trials=[1] * 5, hits=0, error=.0132)), "98.7%")
-        self.assertEqual(theme.accuracy(dict(trials=[1], hits=1, error=1.4)), "0.0%")
-        self.assertEqual(theme.accuracy(dict(trials=[], hits=0, error=None)), "尚無")
+        h = lambda skill, step=1, count=249: dict(skill=skill, step=step, count=count, right=.56)
+        self.assertEqual([theme.verdict(h(s)) for s in (.124, .004, 0, -.03, None)],
+                         ["比不變準 12%", "參考價值低", "參考價值低", "參考價值低", "成績不足"])
+        self.assertEqual(theme.verdict(h(.2, 63, 125)), "樣本太少")
+        self.assertEqual(theme.verdict(h(.05, 21, 209)), "比不變準 5%")
+        self.assertEqual(theme.record(h(.1)), "近一年 249 次預測，方向對 56%")
+
+    def test_scores_are_explained_for_every_period(self):
+        window, engine = self.window(["X"])
+        entry = item("X", "X", "X", "stock", "US")
+        d, closes = days(700), [100 + i % 8 for i in range(700)]
+        made = {(m, d[i]): path(v) for i in origins(700) for m, v in (("holt", 1.01), ("esn", .97), ("lstm+", 1.02))}
+        engine.catalog.find = lambda s: entry
+        window.open("X")
+        for rows, word in ((made, "價格不變"), ({k: v for k, v in made.items() if k[1] == d[-1]}, "滿 60 天才會顯示")):
+            report = forecast.build_report(entry, closes, d, rows)
+            window.show_report(report)
+            for i in range(6):
+                window._choose(i)
+                self.assertIn(word, window.why.text())
+                self.assertFalse(window.cards[i].grab().isNull())
 
     def test_past_forecasts_are_drawn_for_every_period(self):
         from finbaro.ui.chart import ForecastChart
         d, closes = days(700), [100 + i % 7 for i in range(700)]
-        made = {(m, d[i]): path(v) for i in forecast.needed_origins(700, "TW") + forecast.past_origins(d, "TW")
+        made = {(m, d[i]): path(v) for i in origins(700)
                 for m, v in zip(("chronos", "rnn", "esn", "holt"), (1.01, .97, 1.04, .9))}
         chart = ForecastChart()
         chart.resize(800, 320)
@@ -728,7 +854,7 @@ class Interface(unittest.TestCase):
         from PySide6.QtGui import QWheelEvent
         from finbaro.ui.chart import ForecastChart
         d = days(700)
-        made = {("holt", d[i]): path(1.01) for i in forecast.needed_origins(700, "TW")}
+        made = {("holt", d[i]): path(1.01) for i in origins(700)}
         closes = [100 + i % 7 for i in range(700)]
         chart = ForecastChart()
         chart.resize(700, 300)
@@ -757,7 +883,7 @@ class Interface(unittest.TestCase):
         self.assertEqual(forecast_points("rnn", 90, 10, 7, 24), [1, 2, 3, 5, 7, 10])       # 所選期間一定保留
         for market, long in (("TW", 63), ("7D", 90)):
             d = days(700)
-            made = {("holt", d[i]): [[.99, 1.01, 1.03]] * long for i in forecast.needed_origins(700, market)}
+            made = {("holt", d[i]): [[.99, 1.01, 1.03]] * long for i in origins(700, market)}
             report = forecast.build_report(item("X", "X", "X", "stock", market), [100 + i % 7 for i in range(700)], d, made)
             chart = ForecastChart()
             for width in (420, 900):

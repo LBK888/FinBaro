@@ -46,7 +46,7 @@ EVENT_SEARCH = "eFinBaroSearch"        # {"query", "items"}
 REFRESH = 60 * 60          # 每小時確認一次有沒有新的收盤
 NEWS = 30 * 60
 YEARS = 5
-CHUNK = 25                 # 補算過往預測時，每批的起算日數
+CHUNK = 50                 # 補算過往預測時，每批的起算日數，約 25 秒
 HIDE = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
 
 
@@ -73,9 +73,10 @@ class FinBaroEngine(BaseEngine):
         self.next_refresh = 0.0
         self.locks: dict[str, threading.Lock] = {}
         self.reading = set()        # 正在整理新聞的商品
-        self.tried = set()          # 這次執行已補算過的 (商品, 起算日)，算不出來的不再重試
-        self.studied = None         # 正在補算過往預測的商品，只算使用者最後打開的那個
-        self.reports = {s: r for s in self.watch if (r := self.store.get(f"report:{s}")) and "partners" in r}
+        self.tried = set()          # 這次執行已補算過的 (商品, 起算日, 策略)，算不出來的不再重試
+        self.studied = None         # 使用者最後打開的商品，補算過往預測時優先
+        self.filling = False        # 已經排了下一批補算
+        self.reports = {s: r for s in self.watch if (r := self.store.get(f"report:{s}")) and "right" in r["horizons"][0]}        # 舊版的評分方式不同，重算
 
     # 對介面 -----------------------------------------------------------------
     def start(self):
@@ -131,10 +132,16 @@ class FinBaroEngine(BaseEngine):
         self.io.submit(self._guard, self._bars, symbol)
 
     def load_past(self, symbol):
-        """走勢圖的過往預測。先送出已有的，缺的在背景分批補算，近的先算。"""
+        """走勢圖的過往預測。先送出已有的，缺的在背景補算。"""
         self.studied = symbol
         self.io.submit(self._guard, self._send_past, symbol)
-        self.jobs.submit(self._guard, self._past, symbol)
+        self.fill()
+
+    def fill(self):
+        """在背景補齊近一年的逐日預測，評分與走勢圖都用得到。"""
+        if not self.filling:
+            self.filling = True
+            self.jobs.submit(self._guard, self._fill)
 
     def show(self, *symbols):
         self.main_symbols = tuple(s for s in dict.fromkeys(symbols) if s)
@@ -249,29 +256,52 @@ class FinBaroEngine(BaseEngine):
         self.put(EVENT_PAST, dict(symbol=symbol, past=[forecast.past_lines(closes, dates, made, step)
                                                        for step in forecast.steps_for(self.catalog.find(symbol)["market"])]))
 
-    def _past(self, symbol):
-        """一次只算一批再重新排隊，讓例行更新與新打開的商品可以插隊。"""
-        if symbol != self.studied or self.closed.is_set():
+    def _missing(self, symbol, dates, made, models) -> list[int]:
+        """還缺預測的起算位置，新到舊。"""
+        market = self.catalog.find(symbol)["market"]
+        horizon = forecast.steps_for(market)[-1]
+        return [i for i in forecast.past_origins(len(dates), market) if any(
+            (m, dates[i]) not in made and (symbol, dates[i], m) not in self.tried
+            and forecast.usable(m, min(i + 1, forecast.CONTEXT), horizon) for m in models)]
+
+    def _fill(self):
+        """打開的商品優先，再依關注清單的順序。一次只算一批再重新排隊，讓例行更新與新打開的商品可以插隊。"""
+        self.filling = False        # 從這裡開始，新的要求會另排一批，不會漏掉
+        models = available()
+        for symbol in dict.fromkeys([self.studied, *self.watch]):
+            if self.closed.is_set():
+                return
+            if symbol not in self.reports:
+                continue
+            rows, made = self._loaded(symbol), self.store.forecasts(symbol)
+            closes, dates = [b.close_price for b in rows], [b.datetime.date().isoformat() for b in rows]
+            missing = self._missing(symbol, dates, made, models)
+            if missing:
+                break
+        else:
             return
-        entry, rows = self.catalog.find(symbol), self._loaded(symbol)
-        closes, dates = [b.close_price for b in rows], [b.datetime.date().isoformat() for b in rows]
-        models, made = available(), self.store.forecasts(symbol)
-        missing = [i for i in forecast.past_origins(dates, entry["market"]) if any(
-            (m, dates[i]) not in made for m in models
-            if forecast.usable(m, min(i + 1, forecast.CONTEXT), forecast.steps_for(entry["market"])[-1])) and (symbol, dates[i]) not in self.tried]
-        if not missing:
-            return
-        todo = missing[:CHUNK]
-        self.tried.update((symbol, dates[i]) for i in todo)
-        self.put(EVENT_STATUS, dict(busy=True, text=f"補算過往預測，剩 {len(missing)} 天"))
+        entry, todo = self.catalog.find(symbol), missing[:CHUNK]
+        self.tried.update((symbol, dates[i], m) for i in todo for m in models)
+        self.put(EVENT_STATUS, dict(busy=True, text=f'補算近一年成績：{entry["name"]}，剩 {len(missing)} 天'))
         try:
             partners = forecast.Partners(closes, dates, {s: m for s, m in self._markets({}).items() if s != symbol})
             self._save(self._jobs(entry, closes, dates, todo, models, partners, made))
-            self._send_past(symbol)
+            if symbol == self.studied:
+                self._send_past(symbol)
+            report = self.reports[symbol]
+            if report["date"] == dates[-1]:         # 有新收盤時，等例行更新一起算
+                self._publish(entry, closes, dates, report["partners"])
         finally:
             self.put(EVENT_STATUS, dict(busy=False, text=""))
-        if not self.closed.is_set():
-            self.jobs.submit(self._guard, self._past, symbol)
+        self.fill()
+
+    def _publish(self, entry, closes, dates, partners):
+        symbol = entry["symbol"]
+        report = forecast.build_report(entry, closes, dates, self.store.forecasts(symbol), self.store.get("holidays.tw", []),
+                                       self.unit(entry), partners)
+        self.reports[symbol] = report
+        self.store.set(f"report:{symbol}", report)
+        self.put(EVENT_REPORT, report)
 
     def _search_online(self, query, found):
         try:
@@ -301,7 +331,6 @@ class FinBaroEngine(BaseEngine):
         text = ""
         try:
             data = dict(zip(symbols, self.io.map(self.bars, symbols)))
-            holidays = self.store.get("holidays.tw", [])
             waiting, jobs, models, used = {}, [], available(), {}
             markets = self._markets(data)
             for symbol, (closes, dates) in data.items():
@@ -312,21 +341,16 @@ class FinBaroEngine(BaseEngine):
                 partners = forecast.Partners(closes, dates, {s: m for s, m in markets.items() if s != symbol})
                 waiting[symbol] = (entry, closes, dates)
                 used[symbol] = [self.catalog.find(q[0])["name"] for q in partners.pick(len(closes) - 1)]
-                jobs += self._jobs(entry, closes, dates, forecast.needed_origins(len(closes), entry["market"]), models, partners,
+                jobs += self._jobs(entry, closes, dates, [len(closes) - 1], models, partners,
                                    self.store.forecasts(symbol))
             if jobs:
                 self.put(EVENT_STATUS, dict(busy=True, text="模型預報中"))
                 self._save(jobs)
             for symbol, (entry, closes, dates) in waiting.items():
                 try:
-                    report = forecast.build_report(entry, closes, dates, self.store.forecasts(symbol), holidays,
-                                                   self.unit(entry), used[symbol])
+                    self._publish(entry, closes, dates, used[symbol])
                 except ValueError as e:
                     self._fail(entry, str(e))
-                    continue
-                self.reports[symbol] = report
-                self.store.set(f"report:{symbol}", report)
-                self.put(EVENT_REPORT, report)
         except Exception as e:
             text = "更新失敗，稍後會自動再試"
             self.next_refresh = min(self.next_refresh, time.time() + 300)
@@ -335,6 +359,7 @@ class FinBaroEngine(BaseEngine):
                 self._fail(self.catalog.find(symbol), "這次預報沒有完成，稍後會自動再試")
         finally:
             self.put(EVENT_STATUS, dict(busy=False, text=text))
+        self.fill()
 
     @staticmethod
     def _jobs(entry, closes, dates, origins, models, partners, done) -> list[dict]:
