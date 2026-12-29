@@ -41,7 +41,8 @@ DEFAULTS = dict(
     llama_server=next(iter(LOCAL.get("llama_server", [])), "") or shutil.which("llama-server") or "",
     ollama_url="http://localhost:11434", ollama_model="",
     openrouter_model="", openai_url="", openai_model="",
-    red_up=True, on_top=True)
+    red_up=True, on_top=True,
+    terms=0)                                                # 已同意的使用者同意書版本
 SECRETS = ("fugle", "finnhub", "twelve", "openrouter", "openai")
 
 

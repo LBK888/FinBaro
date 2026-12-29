@@ -3,7 +3,7 @@ from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QCursor, QFont, QGuiApplication, QPainter, QPen
 from PySide6.QtWidgets import QToolTip, QWidget
 
-from ..forecast import FULL_NAME
+from ..forecast import FULL_NAME, labels
 from . import theme
 from .theme import draw_weather
 
@@ -31,7 +31,7 @@ class Floating(QWidget):
 
 
 class Tile(Floating):
-    """平時的樣子：輪播關注商品。左上是代號，大圖是今日天氣，下方六根短柱依序是今日到三個月。"""
+    """平時的樣子：輪播關注商品。左上是代號，大圖是下一個交易日的天氣，下方六根短柱依序是六個期間。"""
     clicked = Signal()
     menu = Signal(QPoint)
     moved = Signal(QPoint)
@@ -79,7 +79,7 @@ class Tile(Floating):
 
     def _describe(self):
         entry, report = self.current[0], self.report
-        self.setAccessibleDescription(entry["name"] + (f' 今日{theme.KIND_NAME[report["horizons"][0]["kind"]]}' if report else ""))
+        self.setAccessibleDescription(entry["name"] + (f' {labels(report)[0]}{theme.KIND_NAME[report["horizons"][0]["kind"]]}' if report else ""))
         self.update()
 
     def set_busy(self, busy):
@@ -176,7 +176,6 @@ class Peek(Floating):
     """滑過時展開：每列一個關注商品，每欄一個期間。"""
     picked = Signal(str)
     NAME, CELL, ROW, HEAD, PAD, LIMIT = 104, 40, 40, 30, 14, 10
-    HEADS = ("今日", "明日", "3天", "1週", "1月", "3月")
 
     def __init__(self, tile: Tile):
         super().__init__()
@@ -195,6 +194,11 @@ class Peek(Floating):
         if self.isVisible():
             self._place()
         self.update()
+
+    def heads(self):
+        """各市場的下一個交易日可能不同天（台股已收盤、美股還沒開盤），一致時才寫今日、明日。"""
+        names = {tuple(labels(r)[:2]) for _, r in self.rows if r and "horizons" in r}
+        return (*(names.pop() if len(names) == 1 else ("1天", "2天")), "3天", "1週", "1月", "3月")
 
     def sizeHint(self):
         return QSize(self.NAME + self.CELL * 6 + self.PAD * 2 + EDGE * 2,
@@ -247,7 +251,7 @@ class Peek(Floating):
         report = self.rows[row][1] if row >= 0 else None
         if report and "horizons" in report and 0 <= column < 6:
             h = report["horizons"][column]
-            QToolTip.showText(e.globalPosition().toPoint(), f'{report["entry"]["name"]} {h["label"]}：{theme.KIND_NAME[h["kind"]]} {theme.percent(h["change"])}\n'
+            QToolTip.showText(e.globalPosition().toPoint(), f'{report["entry"]["name"]} {labels(report)[column]}（{theme.short_date(h["target"])}）：{theme.KIND_NAME[h["kind"]]} {theme.percent(h["change"])}\n'
                               f'{FULL_NAME[h["model"]]}，近 {len(h["trials"])} 次準確率 {theme.accuracy(h)}', self)
         else:
             QToolTip.hideText()
@@ -271,7 +275,7 @@ class Peek(Floating):
         left = box.x() + self.PAD + self.NAME
         p.setFont(theme.font(11))
         p.setPen(QColor(theme.MUTED))
-        for i, text in enumerate(self.HEADS):
+        for i, text in enumerate(self.heads()):
             p.drawText(QRectF(left + i * self.CELL, box.y() + 6, self.CELL, self.HEAD - 6), Qt.AlignmentFlag.AlignCenter, text)
         for r, (entry, report) in enumerate(self.rows):
             y = box.y() + self.HEAD + r * self.ROW
