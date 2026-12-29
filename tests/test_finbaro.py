@@ -1,4 +1,5 @@
 """離線測試：python -m unittest discover tests。不需要網路、模型或顯示器。"""
+import json
 import os
 import subprocess
 import sys
@@ -15,9 +16,9 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 import numpy as np  # noqa: E402
 import psutil  # noqa: E402
 
-from finbaro import forecast, fundamentals, llm, news, oddities, sessions  # noqa: E402
+from finbaro import classic, forecast, fundamentals, llm, news, oddities, quotes, sessions, settings  # noqa: E402
 from finbaro.catalog import Catalog, _taiwan, _us, item  # noqa: E402
-from finbaro.datafeed import parse_chart  # noqa: E402
+from finbaro.datafeed import FreeDatafeed, exchange_of, parse_chart  # noqa: E402
 from finbaro.store import Store  # noqa: E402
 
 
@@ -52,6 +53,22 @@ class Prices(unittest.TestCase):
 
     def test_missing_index_close_is_filled_from_same_day_summary(self):
         self.assertEqual(self.chart(None, 3600)[-1][4], 101.0)
+
+
+    def test_yesterdays_missing_index_close_comes_from_the_daily_summary(self):
+        """12/29 開盤後，12/28 的收盤暫時是空的。"""
+        opened = int(datetime(2026, 12, 29, 1, tzinfo=timezone.utc).timestamp())
+        meta = dict(symbol="^TWII", gmtoffset=28800, regularMarketTime=opened + 600, regularMarketPrice=105.0, chartPreviousClose=103.0,
+                    currentTradingPeriod=dict(regular=dict(start=opened, end=opened + 16200)))
+        bar = {k: [100, None, 105] for k in ("open", "high", "low", "close", "volume")}
+        doc = dict(chart=dict(result=[dict(meta=meta, timestamp=[opened - 5 * 86400, opened - 86400, opened], indicators=dict(quote=[bar]))]))
+        from vnpy.trader.object import HistoryRequest
+        req = HistoryRequest(symbol="^TWII", exchange=exchange_of("^TWII"), start=datetime(2026, 1, 1))
+        with mock.patch("finbaro.datafeed.get_json", return_value=doc), mock.patch("finbaro.datafeed.time.time", return_value=opened + 600):
+            rows = FreeDatafeed().query_bar_history(req)
+            self.assertEqual([(b.datetime.day, b.close_price) for b in rows], [(24, 100), (28, 103.0)])
+            meta["chartPreviousClose"] = 100.0          # 與前一筆相同，代表那天休市
+            self.assertEqual(len(FreeDatafeed().query_bar_history(req)), 1)
 
 
 class Sessions(unittest.TestCase):
@@ -90,9 +107,9 @@ class Scoring(unittest.TestCase):
 
     def test_direction_wins_then_error(self):
         report = forecast.build_report(self.entry, self.closes, self.dates, self.both(1.01, .999))
-        self.assertTrue(all(h["model"] == "timesfm" and h["hits"] == 5 and h["opposed"] for h in report["horizons"]))
+        self.assertTrue(all(h["model"] == "timesfm" and h["hits"] == 5 and h["agree"] == 1 and h["total"] == 2 for h in report["horizons"]))
         report = forecast.build_report(self.entry, self.closes, self.dates, self.both(1.5, 1.001))
-        self.assertTrue(all(h["model"] == "chronos" and not h["opposed"] for h in report["horizons"]))
+        self.assertTrue(all(h["model"] == "chronos" and h["agree"] == 2 for h in report["horizons"]))
 
     def test_each_horizon_chooses_its_own_model(self):
         made = self.both(1.01, .99)
@@ -106,11 +123,188 @@ class Scoring(unittest.TestCase):
     def test_works_with_one_model(self):
         made = {k: v for k, v in self.both(1.01, .99).items() if k[0] == "chronos"}
         report = forecast.build_report(self.entry, self.closes, self.dates, made)
-        self.assertTrue(all(h["model"] == "chronos" and not h["opposed"] for h in report["horizons"]))
+        self.assertTrue(all(h["model"] == "chronos" and h["total"] == 1 for h in report["horizons"]))
+
+    def test_strategy_without_a_live_forecast_is_not_chosen(self):
+        """「＋相關市場」要等各市場收盤才有最新預報，在那之前就算歷史較準也不能採用。"""
+        made = self.both(.99, .98)
+        made |= {("lstm+", self.dates[i]): path(1.01) for i in forecast.needed_origins(700, "TW")}
+        pick = lambda: forecast.build_report(self.entry, self.closes, self.dates, made)["horizons"][0]["model"]
+        self.assertEqual(pick(), "lstm+")
+        del made[("lstm+", self.dates[-1])]
+        self.assertNotEqual(pick(), "lstm+")
 
     def test_weather(self):
         kinds = [forecast.weather(c, .01, 1)[0] for c in (.01, .001, 0, -.001, -.01)]
         self.assertEqual(kinds, ["sun", "partly", "cloud", "rain", "storm"])
+
+
+class Related(unittest.TestCase):
+    def setUp(self):
+        self.dates = days(500)
+        rng = np.random.default_rng(4)
+        moves = rng.normal(0, .01, 501)
+        self.lead = (100 * np.exp(np.cumsum(moves[1:]))).tolist()              # 前一天就先動
+        self.closes = (100 * np.exp(np.cumsum(moves[:-1]))).tolist()
+        self.noise = (100 * np.exp(np.cumsum(rng.normal(0, .01, 500)))).tolist()
+
+    def test_leading_market_ranks_first(self):
+        picks = forecast.Partners(self.closes, self.dates, dict(甲=(self.noise, self.dates), 乙=(self.lead, self.dates))).pick(499)
+        self.assertEqual(picks[0][0], "乙")
+        self.assertGreater(picks[0][1], .99)
+        self.assertAlmostEqual(picks[0][2][-1], self.lead[-1])
+
+    def test_never_looks_past_the_origin(self):
+        others = dict(甲=(self.noise, self.dates), 乙=(self.lead, self.dates))
+        before = forecast.Partners(self.closes, self.dates, others).pick(400)
+        broken = {k: (v[:401] + [v[400] * 9] * 99, d) for k, (v, d) in others.items()}
+        after = forecast.Partners(self.closes[:401] + [1.0] * 99, self.dates, broken).pick(400)
+        self.assertEqual(before, after)
+
+    def test_waits_for_overnight_markets(self):
+        p = forecast.Partners(self.closes, self.dates, dict(甲=(self.noise[:-1], self.dates[:-1])))
+        self.assertFalse(p.ready(499, datetime(2026, 12, 28, 6, tzinfo=timezone.utc)))
+        self.assertTrue(p.ready(499, datetime(2026, 12, 29, 0, 30, tzinfo=timezone.utc)))        # 對方休市，不再等
+        p = forecast.Partners(self.closes, self.dates, dict(甲=(self.noise, self.dates)))
+        self.assertTrue(p.ready(499, datetime(2026, 12, 28, 22, tzinfo=timezone.utc)))
+
+
+class Classic(unittest.TestCase):
+    def test_same_as_water_lab(self):
+        ref = json.loads((Path(__file__).parent / "water_lab.json").read_text("utf8"))
+        y = np.array([ref["y"]])
+        for name in ("kalman", "holt", "esn"):
+            np.testing.assert_allclose(getattr(classic, name)(y, 5)[0] + y[0, -1], ref[name], rtol=1e-9, err_msg=name)
+
+    def test_band_is_ordered_and_limited(self):
+        y = np.cumsum(np.random.default_rng(1).normal(0, .01, (2, 200)), 1)
+        out = classic.band(y, np.full((2, 63), 5.0))
+        self.assertTrue((np.diff(out, axis=2) > 0).all())
+        self.assertLess(out[:, -1, 1].max(), 1.15)          # 63 天最多一個標準差，約 8%
+
+
+class Worker(unittest.TestCase):
+    def test_wide_band_is_kept_but_broken_output_is_not(self):
+        """波動大的商品，三個月區間的下緣可能是負的。"""
+        from finbaro.worker import clean
+        self.assertEqual(clean([[-40, 125, 190]] * 2, 100, 2), [[.01, 1.25, 1.9]] * 2)
+        self.assertIsNone(clean([[-40, -5, 190]] * 2, 100, 2))
+        self.assertIsNone(clean([[1, float("nan"), 2]] * 2, 100, 2))
+
+
+class Weights(unittest.TestCase):
+    """用本機的假網站測試模型下載。"""
+
+    def setUp(self):
+        import hashlib
+        import tempfile
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from finbaro import weights
+        self.body, self.asked, test = os.urandom(3 << 20), [], self
+
+        class Site(BaseHTTPRequestHandler):
+            def do_GET(self):
+                begin = int((self.headers["Range"] or "bytes=0-")[6:-1])
+                test.asked.append((self.path.rsplit("/", 1)[1], begin))
+                self.send_response(206 if begin else 200)
+                self.send_header("Content-Length", str(len(test.body) - begin))
+                self.end_headers()
+                try:
+                    self.wfile.write(test.body[begin:])
+                except OSError:
+                    pass        # 對方中途停止下載
+
+            def log_message(self, *_):
+                pass
+        server = HTTPServer(("127.0.0.1", 0), Site)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        temp = tempfile.TemporaryDirectory()
+        real = weights.urlopen
+
+        def local(request, timeout):
+            request.full_url = request.full_url.replace("https://huggingface.co", f"http://127.0.0.1:{server.server_port}")
+            return real(request, timeout=timeout)
+        for patch in (mock.patch.object(weights, "MODELS", Path(temp.name)), mock.patch.object(weights, "urlopen", local),
+                      mock.patch.dict(weights.SPECS, chronos=("a/b", "r", hashlib.sha256(self.body).hexdigest()))):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.addCleanup(temp.cleanup)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.weights = weights
+
+    def test_stopped_download_continues_where_it_left(self):
+        seen = []
+        with self.assertRaises(InterruptedError):
+            self.weights.fetch("chronos", seen.append, lambda: bool(seen))
+        self.assertFalse(self.weights.installed("chronos"))
+        self.weights.fetch("chronos", seen.append)
+        self.assertTrue(self.weights.installed("chronos"))
+        self.assertGreaterEqual(self.asked[-1][1], 1 << 20)
+        self.assertEqual((self.weights.folder("chronos") / "model.safetensors").read_bytes(), self.body)
+        self.assertEqual(seen[-1], 1)
+
+    def test_damaged_file_is_thrown_away(self):
+        self.body = self.body[:-1] + b"?" if self.body[-1:] != b"?" else self.body[:-1] + b"!"
+        with self.assertRaisesRegex(ValueError, "核對失敗"):
+            self.weights.fetch("chronos")
+        self.assertFalse(self.weights.installed("chronos"))
+        self.assertFalse(list(self.weights.MODELS.rglob("*.safetensors.part")))
+
+
+class Quote(unittest.TestCase):
+    TW, US, IDX = item("2330.TW", "2330", "台積電", "stock", "TW"), item("NVDA", "NVDA", "輝達", "stock", "US"), item("^TWII", "TAIEX", "加權", "index", "TW")
+
+    def setUp(self):
+        self.settings = settings.Settings(Store(":memory:"))
+        self.free = dict(price=1.0, prev=1.0, open=1.0, high=1.0, low=1.0, volume=0.0, time="2026-12-29T10:00", open_now=True, source="yahoo")
+
+    def test_source_follows_the_keys(self):
+        pick = lambda e, *k: quotes.provider_for(e, dict.fromkeys(k, "x"))
+        self.assertEqual([pick(self.TW), pick(self.TW, "fugle"), pick(self.TW, "finnhub"), pick(self.US, "twelve"), pick(self.US, "finnhub", "twelve"),
+                          pick(self.IDX, "fugle")], ["yahoo", "fugle", "yahoo", "twelve", "finnhub", "yahoo"])
+        self.assertEqual([quotes.twelve_symbol(dict(symbol=s, kind=k)) for s, k in (("TWD=X", "fx"), ("JPYTWD=X", "fx"), ("BTC-USD", "crypto"))],
+                         ["USD/TWD", "JPY/TWD", "BTC/USD"])
+
+    def test_bad_key_falls_back_and_stops_asking(self):
+        self.settings.set_secret("fugle", "bad")
+        q, paid = quotes.Quotes(self.settings), mock.Mock(side_effect=quotes.Rejected("金鑰無效"))
+        with mock.patch.dict(quotes.FETCH, fugle=paid), mock.patch.object(quotes, "yahoo", return_value=self.free):
+            self.assertEqual(q.every(self.TW, True), quotes.FAST)
+            self.assertEqual([q.fetch(self.TW)["source"], q.fetch(self.TW)["source"]], ["yahoo", "yahoo"])
+        self.assertEqual((paid.call_count, q.every(self.TW, True)), (1, quotes.FREE))
+
+    def test_slows_down_when_over_the_limit(self):
+        self.settings.set_secret("fugle", "x")
+        q = quotes.Quotes(self.settings)
+        with mock.patch.dict(quotes.FETCH, fugle=mock.Mock(side_effect=quotes.Rejected("超過用量上限"))), mock.patch.object(quotes, "yahoo", return_value=self.free):
+            for _ in range(6):
+                q.fetch(self.TW)
+        self.assertEqual(q.every(self.TW, True), quotes.FREE)
+
+    def test_only_due_symbols_are_asked(self):
+        q = quotes.Quotes(self.settings)
+        self.assertEqual(len(q.due([self.TW, self.US], ())), 2)
+        self.assertEqual(q.due([self.TW, self.US], ()), [])
+
+    def test_fugle_lots_become_shares(self):
+        reply = dict(lastPrice=568, previousClose=566, openPrice=574, highPrice=574, lowPrice=564, total=dict(tradeVolume=54538), lastUpdated=1685338200000000)
+        with mock.patch.object(quotes, "call", return_value=reply):
+            got = quotes.fugle(self.TW, "x")
+        self.assertEqual((got["price"], got["volume"], got["time"][:16], got["open_now"]), (568, 54538000, "2023-05-29T13:30", True))
+
+
+class Secrets(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "Windows 限定")
+    def test_keys_are_not_stored_in_plain_text(self):
+        store = Store(":memory:")
+        s = settings.Settings(store)
+        s.set_secret("openai", " sk-測試-123 ")
+        self.assertEqual(s.secret("openai"), "sk-測試-123")
+        self.assertNotIn("sk-", store.get("secret:openai"))
+        s.set_secret("openai", "")
+        self.assertEqual(s.secret("openai"), "")
 
 
 class Saved(unittest.TestCase):
@@ -166,13 +360,11 @@ class News(unittest.TestCase):
             llm.validate(dict(tone="中性", summary="摘要", points=[dict(text="x", impact="利多", refs=[7])]), 3)
 
     def test_llm_never_overcommits_memory(self):
-        model = mock.Mock()
-        model.exists.return_value, model.stat.return_value.st_size = True, 23 * 2 ** 30
-        with mock.patch.object(llm, "MODEL", model), mock.patch.object(llm, "SERVERS", [sys.executable]), \
-                mock.patch.object(llm, "gpu_free", return_value=6 * 2 ** 30), mock.patch.object(llm.subprocess, "Popen") as popen, \
+        brain = llm.LLM(dict(llm="local", llm_model=__file__, llama_server=sys.executable))
+        with mock.patch.object(llm, "SPARE", 31 * 2 ** 30), mock.patch.object(llm, "gpu_free", return_value=6 * 2 ** 30), mock.patch.object(llm.subprocess, "Popen") as popen, \
                 mock.patch.object(llm.psutil, "virtual_memory", return_value=mock.Mock(available=17 * 2 ** 30)):
             with self.assertRaises(llm.Unavailable):
-                llm.LocalLLM()._start()
+                brain._start()
             popen.assert_not_called()
 
 
@@ -192,8 +384,63 @@ class News(unittest.TestCase):
         psutil.wait_procs([child], timeout=5)
         self.assertFalse(child.is_running())
 
+    def service(self, handler, **options):
+        """假的 AI 服務。handler(路徑, 標頭, 內容) 回傳 (狀態碼, 回覆)。"""
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+
+        class Fake(BaseHTTPRequestHandler):
+            def do_POST(self):
+                code, reply = handler(self.path, self.headers, json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                self.send_response(code)
+                self.end_headers()
+                self.wfile.write(json.dumps(reply).encode())
+
+            def log_message(self, *_):
+                pass
+        server = HTTPServer(("127.0.0.1", 0), Fake)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        s = settings.Settings(Store(":memory:"))
+        s.set_secret("openai", "sk-1")
+        for k, v in options.items():
+            s[k] = v.replace("HOST", f"http://127.0.0.1:{server.server_port}")
+        return llm.LLM(s)
+
+    ANSWER = json.dumps(dict(tone="偏多", summary="摘要", points=[dict(text="重點", impact="利多", refs=[1])]), ensure_ascii=False)
+    ENTRY, ITEMS = dict(name="台積電", code="2330"), [dict(time="2026-12-29", source="報社", title="標題", text="")]
+
+    def test_openai_compatible_retries_without_schema(self):
+        seen = []
+
+        def handler(path, headers, body):
+            seen.append((path, headers["Authorization"], "response_format" in body, body["model"]))
+            if "response_format" in body:
+                self.assertGreater(body["max_tokens"], 4000)
+                return 400, dict(error="unsupported")
+            self.assertEqual(set(body), {"model", "messages"})
+            return 200, dict(choices=[dict(message=dict(content=f"<think>想{{}}</think>好的：```json\n{self.ANSWER}\n```"))])
+        got = self.service(handler, llm="openai", openai_url="HOST/v1", openai_model="m").digest(self.ENTRY, self.ITEMS)
+        self.assertEqual((got["tone"], got["points"][0]["refs"], got["service"]), ("偏多", [1], "自訂 AI 服務"))
+        self.assertEqual(seen, [("/v1/chat/completions", "Bearer sk-1", True, "m"), ("/v1/chat/completions", "Bearer sk-1", False, "m")])
+
+    def test_ollama(self):
+        def handler(path, headers, body):
+            self.assertEqual((path, headers["Authorization"], body["stream"], body["format"]), ("/api/chat", None, False, llm.SCHEMA))
+            return 200, dict(message=dict(content=self.ANSWER))
+        self.assertEqual(self.service(handler, llm="ollama", ollama_url="HOST/", ollama_model="q").digest(self.ENTRY, self.ITEMS)["service"], "Ollama")
+
+    def test_service_errors_are_explained(self):
+        brain = self.service(lambda *_: (401, {}), llm="openai", openai_url="HOST", openai_model="m")
+        with self.assertRaisesRegex(llm.Unavailable, "金鑰無效"):
+            brain.digest(self.ENTRY, self.ITEMS)
+        with self.assertRaisesRegex(llm.Unavailable, "http"):
+            llm.base_url("api.example.com")
+        self.assertEqual(llm.base_url("https://a.b/v1/chat/completions"), "https://a.b/v1")
+
     def test_no_new_model_while_closing(self):
-        brain = llm.LocalLLM()
+        brain = llm.LLM(dict(llm="local", llm_model=__file__, llama_server=sys.executable))
         brain.close()
         with mock.patch.object(llm.subprocess, "Popen") as popen, self.assertRaises(llm.Unavailable):
             brain._start()
@@ -279,6 +526,56 @@ class Interface(unittest.TestCase):
         QTest.mouseMove(tile, QPoint(90, 90))
         QTest.mouseRelease(tile, Qt.MouseButton.LeftButton, pos=QPoint(50, 50))
         self.assertEqual((len(clicks), len(moves)), (1, 1))
+
+
+    def test_tile_takes_turns_but_waits_while_open(self):
+        from finbaro.ui.desktop import STAY, Tile
+        tile = Tile()
+        self.assertEqual((STAY, tile.turn.interval(), tile.turn.isActive()), (60000, 60000, True))
+        tile.set_rows([(item(s, s, s, "stock", "US"), None) for s in "ABC"])
+        order = [tile.symbol]
+        for _ in range(3):
+            tile.advance()
+            order.append(tile.symbol)
+        self.assertEqual("".join(order), "ABCA")
+        tile.hold = lambda: True
+        tile.advance()
+        self.assertEqual(tile.symbol, "A")
+        tile.set_rows([(item("B", "B", "B", "stock", "US"), None)])       # 正在顯示的被移除
+        self.assertEqual(tile.symbol, "B")
+
+    def test_weekly_and_monthly_candles(self):
+        from finbaro.ui.chart import average, resample
+        rows = [("2026-12-24", 10, 12, 9, 11, 5), ("2026-12-28", 11, 15, 10, 14, 6), ("2026-12-29", 14, 14, 8, 9, 7), ("2027-01-04", 9, 10, 9, 10, 1)]
+        self.assertEqual(resample(rows, "week")[1], ("2026-12-29", 11, 15, 8, 9, 13))
+        self.assertEqual([r[0] for r in resample(rows, "month")], ["2026-12-29", "2027-01-04"])
+        self.assertEqual(average([1, 2, 3, 4], 3), [None, None, 2, 3])
+        self.assertEqual(average([1, 2], 5), [None, None])
+
+    def test_wheel_zoom_stays_in_range(self):
+        from PySide6.QtCore import QPoint, QPointF, Qt
+        from PySide6.QtGui import QWheelEvent
+        from finbaro.ui.chart import ForecastChart
+        d = days(700)
+        made = {("holt", d[i]): path(1.01) for i in forecast.needed_origins(700, "TW")}
+        closes = [100 + i % 7 for i in range(700)]
+        chart = ForecastChart()
+        chart.resize(700, 300)
+        chart.show_report(forecast.build_report(item("X", "X", "X", "stock", "TW"), closes, d, made), 0)
+        chart.show_bars([(a, c, c + 1, c - 1, c, 10) for a, c in zip(d, closes)])
+
+        def wheel(delta, times):
+            for _ in range(times):
+                chart.wheelEvent(QWheelEvent(QPointF(300, 100), QPointF(300, 100), QPoint(), QPoint(0, delta), Qt.MouseButton.NoButton,
+                                             Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False))
+                self.assertFalse(chart.grab().isNull())
+            return chart.visible_count
+        self.assertLess(wheel(120, 1), 30)
+        self.assertEqual(wheel(120, 30), 10)
+        self.assertEqual(wheel(-120, 40), 700)
+        for mode in ("day", "week", "month"):
+            chart.set_mode(mode)
+            self.assertGreaterEqual(wheel(120, 20), 10)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 """顏色、字型與天氣圖示。
 
-漲跌不用紅綠：台股與美股的紅綠意義相反，改用暖色（升溫）與冷色（降溫），並一律搭配圖形或正負號。
+預報用暖色（升溫）與冷色（降溫）。已發生的漲跌用紅綠，預設依台灣習慣紅漲綠跌，可在設定對調。
 """
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
@@ -22,6 +22,35 @@ def font(size, weight=QFont.Weight.Normal) -> QFont:
     f.setPixelSize(size)
     f.setWeight(weight)
     return f
+
+
+RED, GREEN = "#D6333F", "#12915A"
+RED_UP = True
+
+
+def rise() -> str:
+    return RED if RED_UP else GREEN
+
+
+def fall() -> str:
+    return GREEN if RED_UP else RED
+
+
+def moved(value) -> str:
+    """已發生的漲跌。"""
+    return rise() if value > 0 else fall() if value < 0 else MUTED
+
+
+def amount(v) -> str:
+    if v is None:
+        return ""
+    return f"{v / 1e12:,.2f} 兆" if abs(v) >= 1e12 else f"{v / 1e8:,.{0 if abs(v) >= 1e10 else 1}f} 億" if abs(v) >= 1e8 else f"{v / 1e4:,.0f} 萬" if abs(v) >= 1e4 else f"{v:,.0f}"
+
+
+def accuracy(horizon) -> str:
+    """採用的策略在近 5 次預報中，方向正確的比例。"""
+    trials = horizon["trials"]
+    return f"{horizon['hits'] / len(trials):.0%}" if trials else "尚無"
 
 
 def tone(value) -> str:
@@ -126,6 +155,15 @@ QPushButton#tab:hover, QPushButton#tab:focus {{ color: {INK}; }}
 QPushButton#tab:checked {{ color: {INK}; font-weight: 600; border-bottom: 2px solid {ACCENT}; }}
 QPushButton#link {{ border: none; background: transparent; text-align: left; padding: 0; }}
 QPushButton#link:hover, QPushButton#link:focus {{ color: {ACCENT}; }}
+QPushButton#mode {{ padding: 4px 11px; font-size: 13px; color: {MUTED}; border-radius: 7px; }}
+QPushButton#mode:checked {{ background: #E3EAFB; border-color: #C5D2F3; color: {INK}; font-weight: 600; }}
+QComboBox {{ background: {PAGE}; border: 1px solid {LINE}; border-radius: 9px; padding: 7px 12px; min-width: 150px; }}
+QComboBox::drop-down {{ border: none; width: 28px; }}
+QComboBox:focus {{ border: 1px solid {ACCENT}; }}
+QComboBox QAbstractItemView {{ background: {CARD}; border: 1px solid {LINE}; selection-background-color: {HOVER}; selection-color: {INK}; }}
+QCheckBox {{ spacing: 8px; }}
+QProgressBar {{ background: {LINE}; border: none; border-radius: 3px; }}
+QProgressBar::chunk {{ background: {ACCENT}; border-radius: 3px; }}
 QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
 QScrollBar::handle:vertical {{ background: #C5CFDB; border-radius: 3px; min-height: 32px; }}
 QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::sub-page {{ background: none; height: 0; }}

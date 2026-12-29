@@ -1,19 +1,24 @@
-"""預報規則：期間定義、近 5 次評分、選模型、換成天氣。純計算，不碰網路與模型。"""
+"""預報規則：期間定義、相關市場、近 5 次評分、選策略、換成天氣。純計算，不碰網路與模型。"""
 import math
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
 import numpy as np
 
 from .sessions import future
 
-MODELS = ("timesfm", "chronos")
-MODEL_NAME = dict(timesfm="TimesFM", chronos="Chronos-2")
+# 結尾有 + 的策略會把相關性最高的幾個市場一起當作輸入
+MODELS = ("timesfm", "timesfm+", "chronos", "chronos+", "lstm", "lstm+", "rnn", "esn", "holt", "kalman")
+BASE_NAME = dict(timesfm="TimesFM", chronos="Chronos-2", lstm="LSTM", rnn="RNN", esn="ESN", holt="Holt", kalman="Kalman")
+MODEL_NAME = {m: BASE_NAME[m.rstrip("+")] for m in MODELS}
+MODE_NAME = {m: "＋相關市場" if m.endswith("+") else "只看本身" for m in MODELS}
+FULL_NAME = {m: BASE_NAME[m.rstrip("+")] + ("＋相關市場" if m.endswith("+") else "") for m in MODELS}
 LABELS = ("今日", "明日", "3 天", "一週", "一個月", "三個月")
 STEPS = (1, 2, 3, 5, 21, 63)            # 交易日
 STEPS_7D = (1, 2, 3, 7, 30, 90)         # 全年無休的市場用日曆日
 CONTEXT = 512
 MIN_CONTEXT = 64
 TRIALS = 5
+PARTNERS, CORR_DAYS = 4, 252             # 取前一天相關係數最高的 4 個市場，看最近一年
 # 預期漲跌 ÷ 該期間的正常波動。低於 FLAT 視為持平，高於 STRONG 視為明顯。
 FLAT, STRONG = 0.05, 0.25
 
@@ -33,6 +38,53 @@ def needed_origins(n_bars, market) -> list[int]:
     return sorted(n_bars - 1 - o for o in offsets if n_bars - o >= MIN_CONTEXT)
 
 
+class Partners:
+    """相關市場。第 i 天只看得到當時已經收盤的資料，挑選與輸入都不會用到未來。"""
+
+    def __init__(self, closes, dates, others):
+        """others: {代號: (收盤, 日期)}"""
+        self.dates, self.logs = dates, np.log(closes)
+        self.last = {s: d[-1] for s, (_, d) in others.items() if len(d)}
+        self.names, rows = [], []
+        for symbol, (values, days) in others.items():
+            values = np.asarray(values, float)
+            if len(days) < CORR_DAYS or (values <= 0).any():
+                continue
+            at = np.searchsorted(days, dates, side="right") - 1      # 當天或更早的最後一筆
+            rows.append(np.where(at >= 0, np.log(values)[np.maximum(at, 0)], np.nan))
+            self.names.append(symbol)
+        self.rows = np.array(rows).reshape(len(rows), len(dates))
+
+    def ready(self, i, now=None) -> bool:
+        """同一天的各市場都收盤了才預報，否則回測看得到隔夜美股、實際預報卻看不到，評分會失真。
+        遇到休市不會有資料，最晚等到隔天 00:30 UTC（台北 08:30，台股開盤前）。"""
+        day = self.dates[i]
+        limit = datetime.combine(date.fromisoformat(day) + timedelta(days=1), datetime.min.time(), timezone.utc) + timedelta(minutes=30)
+        return (now or datetime.now(timezone.utc)) >= limit or all(d >= day for d in self.last.values())
+
+    def pick(self, i, context=CONTEXT) -> list[tuple[str, float, list[float]]]:
+        """[(代號, 前一天相關係數, 對齊後的價格)]，由高到低。"""
+        first = max(0, i + 1 - context)
+        lo = max(first, i - CORR_DAYS)
+        if i - lo < 60:
+            return []
+        own = np.diff(self.logs[lo:i + 1])[1:]                       # 隔天的漲跌
+        out = []
+        for name, row in zip(self.names, self.rows):
+            if np.isnan(row[first]):
+                continue
+            theirs = np.diff(row[lo:i + 1])[:-1]
+            if theirs.std() == 0 or own.std() == 0:
+                continue
+            out.append((name, float(np.corrcoef(theirs, own)[0, 1]), np.exp(row[first:i + 1]).tolist()))
+        return sorted(out, key=lambda q: -abs(q[1]))[:PARTNERS]
+
+
+def usable(model, n, horizon) -> bool:
+    """歷史太短時不足以訓練的演算法先不用。"""
+    return n >= dict(rnn=horizon + 80, lstm=horizon + 80, esn=horizon + 51).get(model.rstrip("+"), MIN_CONTEXT)
+
+
 def score(closes, dates, forecasts, model, step) -> list[dict]:
     """新到舊。每次預報記錄方向是否正確、誤差，以及「價格不變」的誤差。"""
     out = []
@@ -48,12 +100,12 @@ def score(closes, dates, forecasts, model, step) -> list[dict]:
 
 
 def choose(scores: dict) -> str:
-    """方向猜對次數多者勝，同分比平均誤差。都沒有紀錄時用 Chronos-2。"""
+    """方向猜對次數多者勝，同分比平均誤差。都沒有紀錄時用排在最前面的。"""
     def key(model):
         s = scores[model]
         return (-sum(t["hit"] for t in s), float(np.mean([t["error"] for t in s])))
     ready = [m for m in MODELS if scores.get(m)]
-    return min(ready, key=key) if ready else "chronos"
+    return min(ready, key=key) if ready else next(iter(scores))
 
 
 def weather(change, sigma, step) -> tuple[str, float]:
@@ -68,7 +120,7 @@ def weather(change, sigma, step) -> tuple[str, float]:
     return kind, max(-1.0, min(1.0, z / (2 * STRONG)))
 
 
-def build_report(entry, closes, dates, forecasts, tw_holidays=()) -> dict:
+def build_report(entry, closes, dates, forecasts, tw_holidays=(), currency="", partners=()) -> dict:
     """單一商品的完整預報，介面只讀這份資料。"""
     market, last = entry["market"], closes[-1]
     steps = steps_for(market)
@@ -81,17 +133,15 @@ def build_report(entry, closes, dates, forecasts, tw_holidays=()) -> dict:
     for label, step in zip(LABELS, steps):
         trials = {m: score(closes, dates, forecasts, m, step) for m in live}
         best = choose(trials)
-        best = best if best in live else next(iter(live))
         change = live[best][step - 1][1] - 1
         kind, strength = weather(change, sigma, step)
-        others = {m: live[m][step - 1][1] - 1 for m in live if m != best}
+        same = sum((path[step - 1][1] - 1) * change > 0 for path in live.values())
         s = trials[best]
         error, naive = (float(np.mean([t[k] for t in s])) if s else None for k in ("error", "naive"))
         horizons.append(dict(
             label=label, step=step, target=targets[step - 1].isoformat(), model=best, change=change,
             low=live[best][step - 1][0] - 1, high=live[best][step - 1][2] - 1, kind=kind, strength=strength,
-            trials=trials, hits=sum(t["hit"] for t in s), error=error, naive=naive,
-            opposed=any(o * change < 0 for o in others.values()), others=others))
+            trials=s, hits=sum(t["hit"] for t in s), error=error, naive=naive, agree=same, total=len(live)))
     return dict(entry=entry, date=dates[-1], close=last, change=last / closes[-2] - 1, sigma=sigma,
-                history=dict(dates=dates[-160:], closes=[round(c, 6) for c in closes[-160:]]),
+                currency=currency, partners=list(partners), history=dict(dates=dates[-160:], closes=[round(c, 6) for c in closes[-160:]]),
                 targets=[t.isoformat() for t in targets], paths=live, horizons=horizons)

@@ -1,13 +1,15 @@
 """桌面圖示與滑過展開的關注預報。"""
 from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QCursor, QFont, QGuiApplication, QPainter, QPen
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QToolTip, QWidget
 
+from ..forecast import FULL_NAME
 from . import theme
 from .theme import draw_weather
 
 TILE, EDGE = 96, 10             # Windows 中圖示為 48px，兩倍即 96px。EDGE 是陰影空間
 UP, DOWN = "#FFC940", "#8FCBFF"
+STAY = 60 * 1000                # 輪播時每個商品停留一分鐘
 
 
 def shadow(p, rect, radius):
@@ -29,27 +31,55 @@ class Floating(QWidget):
 
 
 class Tile(Floating):
-    """平時的樣子：大圖是今日天氣，下方六根短柱依序是今日到三個月。完全沒有文字。"""
+    """平時的樣子：輪播關注商品。左上是代號，大圖是今日天氣，下方六根短柱依序是今日到三個月。"""
     clicked = Signal()
     menu = Signal(QPoint)
     moved = Signal(QPoint)
     entered = Signal()
+    turned = Signal(str)        # 換到下一個商品
 
     def __init__(self):
         super().__init__()
         self.setFixedSize(TILE + EDGE * 2, TILE + EDGE * 2)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.report, self.busy, self.angle = None, False, 0
+        self.rows, self.symbol, self.busy, self.angle = [], None, False, 0
+        self.hold = lambda: False           # 滑過面板開著時先不換
+        self.turn = QTimer(self, interval=STAY, timeout=self.advance)
+        self.turn.start()
         self.press = self.origin = None
         self.dragging = False
         self.spin = QTimer(self, interval=40, timeout=self._turn)
         self.setAccessibleName("金融氣象局")
 
-    def set_report(self, report):
-        self.report = report if report and "horizons" in report else None
-        if self.report:
-            h = self.report["horizons"][0]
-            self.setAccessibleDescription(f'{report["entry"]["name"]} 今日{theme.KIND_NAME[h["kind"]]}')
+    def set_rows(self, rows):
+        """rows: [(entry, report 或 None)]，順序就是輪播順序。"""
+        self.rows = rows
+        if self.symbol not in [e["symbol"] for e, _ in rows]:
+            self._show(0)
+        self._describe()
+
+    @property
+    def current(self):
+        return next(((e, r) for e, r in self.rows if e["symbol"] == self.symbol), (None, None))
+
+    @property
+    def report(self):
+        report = self.current[1]
+        return report if report and "horizons" in report else None
+
+    def advance(self):
+        if self.rows and not self.hold():
+            symbols = [e["symbol"] for e, _ in self.rows]
+            self._show((symbols.index(self.symbol) + 1) % len(symbols))
+
+    def _show(self, i):
+        self.symbol = self.rows[i][0]["symbol"]
+        self._describe()
+        self.turned.emit(self.symbol)
+
+    def _describe(self):
+        entry, report = self.current[0], self.report
+        self.setAccessibleDescription(entry["name"] + (f' 今日{theme.KIND_NAME[report["horizons"][0]["kind"]]}' if report else ""))
         self.update()
 
     def set_busy(self, busy):
@@ -69,7 +99,9 @@ class Tile(Floating):
         shadow(p, box, 22)
         p.setBrush(theme.sky(box, kind))
         p.drawRoundedRect(box, 22, 22)
-        draw_weather(p, QRectF(box.x() + 21, box.y() + 4, 54, 54), kind, on_sky=True)
+        draw_weather(p, QRectF(box.x() + 25, box.y() + 16, 46, 46), kind, on_sky=True)
+        if self.rows:
+            self._code(p, self.current[0]["code"], QRectF(box.x() + 11, box.y() + 6, TILE - (36 if self.busy else 20), 16))
         band = QRectF(box.x() + 8, box.bottom() - 36, TILE - 16, 28)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(14, 24, 44, 120))
@@ -80,6 +112,18 @@ class Tile(Floating):
             p.setPen(QPen(QColor(255, 255, 255, 210), 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawArc(QRectF(box.right() - 21, box.y() + 9, 12, 12), -self.angle * 16, 250 * 16)
+
+    @staticmethod
+    def _code(p, text, box):
+        for size in (13, 12, 11, 10, 9):        # 較長的代號縮小字級，仍放不下才截斷
+            p.setFont(theme.font(size, QFont.Weight.Bold))
+            if p.fontMetrics().horizontalAdvance(text) <= box.width():
+                break
+        text = p.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, int(box.width()))
+        p.setPen(QColor(14, 24, 44, 110))
+        p.drawText(box.translated(0, 1), Qt.AlignmentFlag.AlignVCenter, text)
+        p.setPen(QColor("#FFFFFF"))
+        p.drawText(box, Qt.AlignmentFlag.AlignVCenter, text)
 
     def _bars(self, p, band):
         gap, mid = band.width() / 6, band.center().y()
@@ -199,6 +243,14 @@ class Peek(Floating):
         if row != self.hover:
             self.hover = row
             self.update()
+        column = int((e.position().x() - EDGE - self.PAD - self.NAME) // self.CELL)
+        report = self.rows[row][1] if row >= 0 else None
+        if report and "horizons" in report and 0 <= column < 6:
+            h = report["horizons"][column]
+            QToolTip.showText(e.globalPosition().toPoint(), f'{report["entry"]["name"]} {h["label"]}：{theme.KIND_NAME[h["kind"]]} {theme.percent(h["change"])}\n'
+                              f'{FULL_NAME[h["model"]]}，近 {len(h["trials"])} 次準確率 {theme.accuracy(h)}', self)
+        else:
+            QToolTip.hideText()
 
     def leaveEvent(self, _):
         self.hover = -1

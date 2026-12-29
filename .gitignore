@@ -27,3 +27,7 @@ results/
 /run.py
 /Short vid/
 /data-science-shorts*
+
+# 打包
+/build/
+/dist/

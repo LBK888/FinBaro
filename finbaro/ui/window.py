@@ -9,7 +9,8 @@ from PySide6.QtWidgets import (QAbstractButton, QButtonGroup, QFrame, QGridLayou
                                QStyledItemDelegate, QVBoxLayout, QWidget)
 
 from ..catalog import KIND_LABEL
-from ..forecast import MODEL_NAME
+from ..forecast import FULL_NAME, MODE_NAME, MODEL_NAME
+from ..quotes import NAMES
 from . import theme
 from .chart import ForecastChart, OddChart, QuarterBars
 from .theme import draw_weather, font
@@ -108,7 +109,7 @@ class ForecastCard(QAbstractButton):
     def __init__(self):
         super().__init__()
         self.setCheckable(True)
-        self.setMinimumSize(104, 158)
+        self.setMinimumSize(104, 194)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.data = None
 
@@ -116,7 +117,7 @@ class ForecastCard(QAbstractButton):
         self.data = data
         if data:
             self.setAccessibleName(f'{data["label"]} {theme.KIND_NAME[data["kind"]]} {theme.percent(data["change"])}')
-            self.setToolTip(f'{theme.KIND_NAME[data["kind"]]}，圓點是 {MODEL_NAME[data["model"]]} 近 {len(data["trials"][data["model"]])} 次預報，實心為方向正確')
+            self.setToolTip(f'{theme.KIND_NAME[data["kind"]]}，採用 {FULL_NAME[data["model"]]}。圓點是它近 {len(data["trials"])} 次預報，實心為方向正確')
         self.update()
 
     def paintEvent(self, _):
@@ -141,7 +142,7 @@ class ForecastCard(QAbstractButton):
         p.setPen(QColor(theme.tone(d["change"]) if d["kind"] != "cloud" else theme.MUTED))
         p.setFont(font(17, Bold))
         p.drawText(QRectF(box.x(), box.y() + 94, box.width(), 22), center, theme.percent(d["change"]))
-        trials = d["trials"][d["model"]]
+        trials = d["trials"]
         left = box.center().x() - (len(trials) - 1) * 5.5
         for i, t in enumerate(reversed(trials)):        # 舊到新，由左到右
             p.setPen(QPen(QColor(theme.MUTED), 1.3))
@@ -149,19 +150,27 @@ class ForecastCard(QAbstractButton):
             p.drawEllipse(QRectF(left + i * 11 - 3, box.y() + 121, 6, 6))
         p.setPen(QColor(theme.MUTED))
         p.setFont(font(11))
-        p.drawText(QRectF(box.x(), box.y() + 131, box.width(), 16), center, MODEL_NAME[d["model"]])
+        p.drawText(QRectF(box.x(), box.y() + 130, box.width(), 16), center, f"準確率 {theme.accuracy(d)}")
+        p.setPen(QColor(theme.INK))
+        p.setFont(font(12, Bold))
+        p.drawText(QRectF(box.x(), box.y() + 152, box.width(), 16), center, MODEL_NAME[d["model"]])
+        p.setPen(QColor(theme.ACCENT if d["model"].endswith("+") else theme.MUTED))
+        p.setFont(font(11))
+        p.drawText(QRectF(box.x(), box.y() + 168, box.width(), 16), center, MODE_NAME[d["model"]])
 
 
 class MainWindow(QWidget):
     settings_requested = Signal(object)
+    focused = Signal()          # 換了商品，或視窗收起、打開
 
     def __init__(self, engine):
         super().__init__()
         self.engine, self.symbol, self.searching, self.loaded = engine, None, False, 0.0
+        self.quote, self.online = {}, None
         self.setObjectName("window")
         self.setWindowTitle("金融氣象局")
         self.setStyleSheet(theme.QSS)
-        self.resize(1060, 720)
+        self.resize(1060, 780)
         self.setMinimumSize(920, 620)
         root = QHBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -170,6 +179,8 @@ class MainWindow(QWidget):
         root.addWidget(self._detail(), 1)
         QShortcut(QKeySequence("Ctrl+F"), self, self.search.setFocus)
         QShortcut(QKeySequence("Esc"), self, self._escape)
+        self.report = None
+        self.set_live(None)
         self.show_watch()
 
     # 版面 -------------------------------------------------------------------
@@ -200,10 +211,14 @@ class MainWindow(QWidget):
         box.addWidget(self.empty)
         foot = QHBoxLayout()
         foot.setContentsMargins(20, 0, 12, 0)
-        self.status = label("", 12, theme.MUTED, wrap=True)
+        self.live, self.status = label("", 13, weight=Bold), label("", 12, theme.MUTED)
+        state = QVBoxLayout()
+        state.setSpacing(0)
+        state.addWidget(self.live)
+        state.addWidget(self.status)
         gear = QPushButton("設定")
         gear.clicked.connect(lambda: self.settings_requested.emit(gear))
-        foot.addWidget(self.status, 1)
+        foot.addLayout(state, 1)
         foot.addWidget(gear)
         box.addLayout(foot)
         return side
@@ -222,14 +237,19 @@ class MainWindow(QWidget):
         prices = QVBoxLayout()
         prices.setSpacing(2)
         self.price, self.day = label("", 23, weight=Bold), label("", 13, theme.MUTED)
-        for w in (self.price, self.day):
-            w.setAlignment(Qt.AlignmentFlag.AlignRight)
-            prices.addWidget(w)
-        self.follow, self.pin = QPushButton(), QPushButton()
+        self.unit = label("", 14, theme.MUTED, Bold)
+        line = QHBoxLayout()
+        line.setSpacing(6)
+        line.addStretch()
+        line.addWidget(self.price)
+        line.addWidget(self.unit, 0, Qt.AlignmentFlag.AlignBottom)
+        self.unit.setContentsMargins(0, 0, 0, 4)
+        prices.addLayout(line)
+        self.day.setAlignment(Qt.AlignmentFlag.AlignRight)
+        prices.addWidget(self.day)
+        self.follow = QPushButton()
         self.follow.clicked.connect(self._toggle)
-        self.pin.clicked.connect(self._pin)
         head.addLayout(names, 1)
-        head.addWidget(self.pin)
         head.addWidget(self.follow)
         head.addSpacing(14)
         head.addLayout(prices)
@@ -277,7 +297,7 @@ class MainWindow(QWidget):
         self.odd_box, odd_page = self._scroll()
         self.pages.addWidget(odd_page)
         self.body.addWidget(content)
-        box.addWidget(label("模型預報僅供參考，不是投資建議。", 12, theme.MUTED))
+        box.addWidget(label("準確率只算近 5 次。回測中照這個方法挑出的策略，之後的方向約只對五成。預報僅供參考，不是投資建議。", 12, theme.MUTED))
         return page
 
     def _trend_page(self):
@@ -285,6 +305,19 @@ class MainWindow(QWidget):
         box = QVBoxLayout(card)
         box.setContentsMargins(14, 12, 8, 12)
         self.chart = ForecastChart()
+        modes, group = QHBoxLayout(), QButtonGroup(self)
+        modes.setSpacing(6)
+        self.modes = []
+        for text, mode in (("走勢", "line"), ("日K", "day"), ("週K", "week"), ("月K", "month")):
+            b = QPushButton(text, objectName="mode", checkable=True, checked=mode == "line")
+            b.clicked.connect(lambda _=False, m=mode: self.chart.set_mode(m))
+            group.addButton(b)
+            modes.addWidget(b)
+            self.modes.append(b)
+        modes.addStretch()
+        modes.addWidget(label("滾輪縮放，拖曳看更早，按兩下還原", 12, theme.MUTED))
+        modes.addSpacing(8)
+        box.addLayout(modes)
         self.why = label("", 13, theme.MUTED, wrap=True)
         box.addWidget(self.chart, 1)
         box.addWidget(self.why)
@@ -355,8 +388,12 @@ class MainWindow(QWidget):
                 clear(box)
                 box.addWidget(label(text, 14, theme.MUTED))
                 box.addStretch()
+            self.quote = {}
             report = self.engine.report(self.symbol)
             self.show_report(report or dict(entry=entry))
+            self.show_quote(dict(symbol=self.symbol, quote=self.engine.quotes.latest.get(self.symbol)))
+            self.engine.load_bars(self.symbol)
+            self.focused.emit()
             if not report:
                 self.engine.refresh([self.symbol])
             self.loaded = 0.0
@@ -364,6 +401,8 @@ class MainWindow(QWidget):
             self.loaded = time.time()
             self.engine.load_details(self.symbol)
         self.list.viewport().update()
+        if not self.searching:
+            self.list.setFocus()
 
     def show_report(self, report):
         if report["entry"]["symbol"] != self.symbol:
@@ -375,34 +414,63 @@ class MainWindow(QWidget):
         self._buttons()
         self.list.viewport().update()
         if "horizons" not in report:
-            self.price.setText("")
-            self.day.setText("")
-            self.message.setText(report.get("error") or "模型預報中，第一次約需 20 秒")
+            for w in (self.price, self.unit, self.day):
+                w.setText("")
+            self.message.setText(report.get("error") or "模型預報中，第一次約需一分鐘")
             self.body.setCurrentIndex(0)
             return
-        self.price.setText(theme.price(report["close"]))
-        change = report["change"]
-        self.day.setText(f'{theme.short_date(report["date"])} 收盤  {"▲" if change > 0 else "▼" if change < 0 else ""} {theme.percent(change)}')
         for card, h in zip(self.cards, report["horizons"]):
             card.set_data(h)
+        fresh = self.report is None or self.report["entry"]["symbol"] != self.symbol or self.report["date"] != report["date"]
         self.report = report
+        self._header()
         self.body.setCurrentIndex(1)
+        if fresh and self.loaded:
+            self.engine.load_bars(self.symbol)      # 有新的收盤
         self._choose(next(i for i, c in enumerate(self.cards) if c.isChecked()))
+
+    def show_quote(self, data):
+        if data["symbol"] == self.symbol and data["quote"]:
+            self.quote = data["quote"]
+            self._header()
+            self.chart.show_quote(self.quote)
+
+    def show_bars(self, data):
+        if data["symbol"] == self.symbol and data["bars"]:
+            self.chart.show_bars(data["bars"])
+
+    def _header(self):
+        """盤中或收盤價，報價比最近收盤新時以報價為準。"""
+        r, q = self.report, self.quote
+        if not r or r["entry"]["symbol"] != self.symbol:
+            return
+        value, change, when = r["close"], r["change"], f'{theme.short_date(r["date"])} 收盤'
+        if q and q["time"][:10] > r["date"]:
+            value, change = q["price"], q["price"] / q["prev"] - 1
+            when = f'{theme.short_date(q["time"])} 收盤'
+            if q["open_now"]:           # 盤中用這台電腦的時間，收盤日期則依交易所當地
+                when = datetime.fromisoformat(q["time"]).astimezone().strftime("%m/%d %H:%M 盤中").lstrip("0")
+        self.price.setText(theme.price(value))
+        self.unit.setText(r["currency"])
+        self.day.setText(f'{when}  {"▲" if change > 0 else "▼" if change < 0 else ""} {theme.percent(change)}')
+        self.day.setStyleSheet(f"color:{theme.moved(change)};font-size:13px;font-weight:600;background:transparent;")
+        self.day.setToolTip(f'報價來源：{NAMES[q["source"]]}' if q else "")
 
     def _choose(self, i):
         self.chart.show_report(self.report, i)
         h = self.report["horizons"][i]
-        trials = h["trials"][h["model"]]
-        text = f'{h["label"]}採用 {MODEL_NAME[h["model"]]}'
+        trials = h["trials"]
+        text = f'{h["label"]}採用 {FULL_NAME[h["model"]]}'
         if trials:
-            text += f'：近 {len(trials)} 次預報，方向對 {h["hits"]} 次，平均誤差 {h["error"] * 100:.1f}%。'
+            text += f'：近 {len(trials)} 次預報，方向對 {h["hits"]} 次（準確率 {theme.accuracy(h)}），平均誤差 {h["error"] * 100:.1f}%。'
             if h["error"] >= h["naive"]:
                 text += f'同期直接假設價格不變的誤差是 {h["naive"] * 100:.1f}%，這項預報的參考價值有限。'
         else:
             text += "：歷史資料不足，尚無評分。"
-        if h["opposed"]:
-            other, value = next(iter(h["others"].items()))
-            text += f'{MODEL_NAME[other]} 看法相反（{theme.percent(value)}）。'
+        if h["total"] > 1:
+            text += f'{h["total"]} 種策略中有 {h["agree"]} 種同方向。'
+        if h["model"].endswith("+") and self.report["partners"]:
+            text += f'參考市場：{"、".join(self.report["partners"])}。'
         self.why.setText(text)
 
     def _buttons(self):
@@ -412,9 +480,6 @@ class MainWindow(QWidget):
         watched = self.symbol in watch
         self.follow.setText("取消關注" if watched else "加入關注")
         self.follow.setEnabled(not watched or len(watch) > 1)
-        self.pin.setVisible(watched)
-        self.pin.setText("桌面顯示中" if watched and watch[0] == self.symbol else "顯示在桌面")
-        self.pin.setEnabled(watched and watch[0] != self.symbol)
 
     def _toggle_entry(self, entry):
         self.engine.toggle(entry)
@@ -424,12 +489,22 @@ class MainWindow(QWidget):
     def _toggle(self):
         self._toggle_entry(self.entry)
 
-    def _pin(self):
-        self.engine.pin(self.symbol)
-
     def set_status(self, data):
-        report = self.engine.report(self.engine.watch[0])
-        self.status.setText(data["text"] or (f'更新於 {datetime.now():%H:%M}' if report else ""))
+        self.working = data["text"]
+        self._status()
+
+    def set_live(self, data):
+        """綠點：報價持續更新中。紅點：連不上網路，畫面是最後一次的資料。"""
+        self.online = data
+        self.working = getattr(self, "working", "")
+        self._status()
+
+    def _status(self):
+        d = self.online
+        color, text = (theme.MUTED, "連線中") if not d else ("#12915A", "Live") if d["online"] else ("#D6333F", "Offline")
+        self.live.setTextFormat(Qt.TextFormat.RichText)
+        self.live.setText(f'<span style="color:{color}">●</span> {text}')
+        self.status.setText(self.working or (f'更新於 {d["at"]:%H:%M:%S}' if d and d["at"] else ""))
 
     # 新聞 -------------------------------------------------------------------
     def show_news(self, data):
@@ -452,7 +527,9 @@ class MainWindow(QWidget):
         top = QHBoxLayout()
         top.addWidget(label(f'近期消息{digest["tone"]}', 16, weight=Bold))
         top.addStretch()
-        by = "本地 AI 整理中" if data.get("pending") else "本地 AI 整理" if digest["by"] == "llm" else "依標題自動分類"
+        by = "AI 整理中" if data.get("pending") else f'{digest.get("service", "AI")} 整理' if digest["by"] == "llm" else "依標題自動分類"
+        if digest.get("why"):
+            by += f'（{digest["why"]}）'
         top.addWidget(label(by, 12, theme.MUTED))
         inner.addLayout(top)
         inner.addWidget(label(digest["summary"], 14, wrap=True))
@@ -573,7 +650,20 @@ class MainWindow(QWidget):
         box.addWidget(label("「多半是巧合」表示隨機打亂日期也常出現這種差距，過去的規律不代表會重演。", 12, theme.MUTED, wrap=True))
         box.addStretch()
 
+    def retint(self):
+        """漲跌顏色改變後重畫。"""
+        self._header()
+        self.chart.update()
+
     def closeEvent(self, e):
         """關閉只是收回桌面圖示。"""
         e.ignore()
         self.hide()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self.focused.emit()
+
+    def hideEvent(self, e):
+        super().hideEvent(e)
+        self.focused.emit()
