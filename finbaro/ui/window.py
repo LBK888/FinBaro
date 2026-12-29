@@ -12,7 +12,7 @@ from ..catalog import KIND_LABEL
 from ..forecast import FULL_NAME, MODE_NAME, MODEL_NAME
 from ..quotes import NAMES
 from . import theme
-from .chart import ForecastChart, OddChart, QuarterBars
+from .chart import AHEAD, ForecastChart, OddChart, QuarterBars
 from .theme import draw_weather, font
 
 Bold = QFont.Weight.DemiBold
@@ -471,6 +471,8 @@ class MainWindow(QWidget):
             text += f'{h["total"]} 種策略中有 {h["agree"]} 種同方向。'
         if h["model"].endswith("+") and self.report["partners"]:
             text += f'參考市場：{"、".join(self.report["partners"])}。'
+        if h["step"] < AHEAD:
+            text += "空心點是同一策略再往後的預報，不在上述準確率內。"
         self.why.setText(text)
 
     def _buttons(self):

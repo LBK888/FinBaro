@@ -3,7 +3,7 @@ import os
 import sys
 from pathlib import Path
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 FROZEN = getattr(sys, "frozen", False)       # 封裝後的 exe
 ROOT = Path(sys.executable if FROZEN else __file__).resolve().parent
 ROOT = ROOT if FROZEN else ROOT.parent

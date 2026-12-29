@@ -578,5 +578,25 @@ class Interface(unittest.TestCase):
             self.assertGreaterEqual(wheel(120, 20), 10)
 
 
+    def test_forecast_shows_several_future_days(self):
+        from finbaro.ui.chart import ForecastChart, forecast_points
+        self.assertEqual(forecast_points("holt", 63, 10, 1, 24), list(range(1, 11)))
+        self.assertEqual(forecast_points("chronos+", 63, 63, 63, 4), [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 63])
+        self.assertEqual(forecast_points("lstm+", 63, 10, 1, 24), [1, 2, 3, 5, 10])        # 內插的日子不標
+        self.assertEqual(forecast_points("rnn", 90, 10, 7, 24), [1, 2, 3, 5, 7, 10])       # 所選期間一定保留
+        for market, long in (("TW", 63), ("7D", 90)):
+            d = days(700)
+            made = {("holt", d[i]): [[.99, 1.01, 1.03]] * long for i in forecast.needed_origins(700, market)}
+            report = forecast.build_report(item("X", "X", "X", "stock", market), [100 + i % 7 for i in range(700)], d, made)
+            chart = ForecastChart()
+            for width in (420, 900):
+                chart.resize(width, 300)
+                for i in range(6):
+                    chart.show_report(report, i)
+                    for at in range(60, width, 40):       # 游標移過每個區段都不能出錯
+                        chart.cursor_x = at
+                        self.assertFalse(chart.grab().isNull())
+
+
 if __name__ == "__main__":
     unittest.main()
