@@ -34,6 +34,7 @@ def load_timesfm():
 
 
 def load_chronos():
+    os.environ["USE_HUB_KERNELS"] = "0"        # transformers 預設會從網路載入加速程式，這裡不需要
     import torch
     from chronos import Chronos2Pipeline
     model = Chronos2Pipeline.from_pretrained(str(weights.folder("chronos")), device_map="cpu", local_files_only=True,

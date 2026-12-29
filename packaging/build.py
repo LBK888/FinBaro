@@ -2,6 +2,8 @@
 
 不含任何模型權重。TimesFM 的授權禁止轉散布，Chronos-2 由程式第一次啟動時下載。
 """
+import json
+import math
 import os
 import shutil
 import subprocess
@@ -50,6 +52,22 @@ def notices(path):
     path.write_text("\n\n".join(parts), encoding="utf8")
 
 
+def check(exe):
+    """用封裝好的程式把每種策略各跑一次。少任何一種就中止，不產生安裝檔。"""
+    from finbaro import weights
+    from finbaro.forecast import MODELS
+    here = Path(os.environ["FINBARO_HOME"])
+    names = [m for m in MODELS if m.rstrip("+") not in weights.SPECS or weights.installed(m.rstrip("+"))]
+    waves = [[100 + i * .1 + 5 * math.sin(i / (7 + k)) for i in range(512)] for k in range(5)]
+    (here / "in.json").write_text(json.dumps([dict(id="x", values=waves[0], horizon=21, models=names, partners=waves[1:])]))
+    done = subprocess.run([str(exe), "--worker", str(here / "in.json"), str(here / "out.json")], capture_output=True, timeout=300,
+                          env=os.environ | dict(FINBARO_MODELS=str(weights.MODELS)))
+    made = json.loads((here / "out.json").read_text()) if (here / "out.json").exists() else {}
+    if missing := set(names) - set(made):
+        raise SystemExit(f"{missing} 在 exe 中無法執行\n" + done.stderr.decode("utf8", "replace")[-3000:])
+    print("OK", len(names), "種策略", "" if len(names) == len(MODELS) else "（未測沒有下載的模型）")
+
+
 def pack(folder, target):
     """壓成一個自解壓縮的 exe。執行後選資料夾即可解開。"""
     tool = Path(os.environ["ProgramFiles"]) / "7-Zip"
@@ -80,6 +98,7 @@ def main():
     notices(out / "THIRD-PARTY-LICENSES.txt")
     shutil.copytree(ROOT / "packaging" / "licenses", out / "licenses", dirs_exist_ok=True)
     print("OK", out, f"{sum(f.stat().st_size for f in out.rglob('*') if f.is_file()) / 2 ** 20:,.0f} MB")
+    check(out / "FinBaro.exe")
     pack(out, ROOT / "dist" / "FinBaro-win64.exe")
 
 
