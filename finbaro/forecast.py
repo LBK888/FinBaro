@@ -20,6 +20,8 @@ NEW_YORK = ZoneInfo("America/New_York")
 CONTEXT = 512
 MIN_CONTEXT = 64
 TRIALS = 5
+PAST_DAYS, PAST_SPAN = 50, 160          # 走勢圖的過往預測：最近 50 個交易日逐日，更早的每週一次，涵蓋圖上最長的 160 天
+PAST_MODELS = 4                         # 策略太少時分不出前 25% 與後 25%
 PARTNERS, CORR_DAYS = 4, 252             # 取前一天相關係數最高的 4 個市場，看最近一年
 # 預期漲跌 ÷ 該期間的正常波動。低於 FLAT 視為持平，高於 STRONG 視為明顯。
 FLAT, STRONG = 0.05, 0.25
@@ -49,6 +51,29 @@ def needed_origins(n_bars, market) -> list[int]:
     """需要預報的起算位置（索引），含最新一筆。"""
     offsets = {0} | {o for s in steps_for(market) for o in trial_offsets(s)}
     return sorted(n_bars - 1 - o for o in offsets if n_bars - o >= MIN_CONTEXT)
+
+
+def past_origins(dates, market) -> list[int]:
+    """走勢圖要畫過往預測所需的起算位置，新到舊。每週取最後一個交易日，過了一天仍是同一批，不必重算。"""
+    n = len(dates)
+    recent = range(n - 2, max(n - 2 - PAST_DAYS, MIN_CONTEXT - 2), -1)
+    first = max(MIN_CONTEXT - 1, n - 1 - PAST_SPAN - steps_for(market)[-1])
+    week = lambda i: date.fromisoformat(dates[i]).isocalendar()[:2]
+    return [*recent, *(i for i in range(min(recent, default=n - 1) - 1, first - 1, -1) if week(i) != week(i + 1))]
+
+
+def past_lines(closes, dates, forecasts, step) -> list[tuple]:
+    """[(目標日, 高標, 平均, 低標)]，舊到新。都是在 step 天前做的預測價格。
+    高標、低標是把各策略依當天的誤差由小到大排，落在前 25% 與後 25% 位置的那一個，事後才知道是哪個策略。"""
+    out = []
+    for i in range(len(closes) - step):
+        actual = closes[i + step]
+        made = sorted((closes[i] * path[step - 1][1] for m in MODELS
+                       if (path := forecasts.get((m, dates[i]))) and len(path) >= step), key=lambda v: abs(v - actual))
+        if len(made) >= PAST_MODELS:
+            top = len(made) - 1
+            out.append((dates[i + step], made[round(top * .25)], sum(made) / len(made), made[round(top * .75)]))
+    return out
 
 
 class Partners:

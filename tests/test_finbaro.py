@@ -134,6 +134,27 @@ class Scoring(unittest.TestCase):
         self.assertEqual(names("2026-12-30T15:00", "2026-12-29", "2026-12-30"), ["昨日", "今日"])       # 還沒更新
         self.assertEqual(len(forecast.labels(forecast.build_report(self.entry, self.closes, self.dates, self.both(1.01, .99)))), 6)
 
+    def test_past_lines_rank_strategies_by_error(self):
+        dates, closes = days(100), [100.0] * 100
+        names = ("timesfm", "chronos", "lstm", "rnn", "holt")
+        made = {(m, dates[90]): path(v) for m, v in zip(names, (1.01, .98, 1.03, .96, 1.05))}       # 誤差 1 到 5
+        made |= {(m, dates[80]): path(1.1) for m in names[:3]}      # 策略太少，不畫
+        made |= {(m, dates[98]): path(1.1) for m in names}          # 五天後還沒到，不畫
+        (day, high, mean, low), = forecast.past_lines(closes, dates, made, 5)
+        self.assertEqual(day, dates[95])
+        self.assertEqual([round(v, 6) for v in (high, mean, low)], [98, 100.6, 96])
+
+    def test_past_origins_need_little_work_each_day(self):
+        d = days(701)
+        for market in ("TW", "7D"):
+            today, tomorrow = ([dates[i] for i in forecast.past_origins(dates, market)] for dates in (d[:-1], d))
+            self.assertEqual((today[0], tomorrow[0]), (d[-3], d[-2]))
+            self.assertEqual(today[:forecast.PAST_DAYS], d[-3:-3 - forecast.PAST_DAYS:-1])
+            self.assertEqual(sorted(today, reverse=True), today)
+            self.assertLessEqual(len(set(tomorrow) - set(today)), 1)
+            self.assertLess(len(today), 100)
+        self.assertEqual(forecast.past_origins(d[:40], "TW"), [])
+
     def test_works_with_one_model(self):
         made = {k: v for k, v in self.both(1.01, .99).items() if k[0] == "chronos"}
         report = forecast.build_report(self.entry, self.closes, self.dates, made)
@@ -541,6 +562,112 @@ class Interface(unittest.TestCase):
         QTest.mouseRelease(tile, Qt.MouseButton.LeftButton, pos=QPoint(50, 50))
         self.assertEqual((len(clicks), len(moves)), (1, 1))
 
+
+    def window(self, watch):
+        """接上假引擎的完整視窗。"""
+        from types import SimpleNamespace
+        from finbaro.ui.window import MainWindow
+        engine = mock.MagicMock()
+        engine.watch = watch
+        engine.catalog.find = lambda s: item(s, s, s, "stock", "US")
+        engine.search = lambda text: [item(s, s, s, "stock", "US") for s in "XYZ"]
+        engine.quotes = SimpleNamespace(latest={})
+        engine.report = lambda s: None
+        engine.set_watch = lambda order: setattr(engine, "watch", order)
+        window = MainWindow(engine)
+        window.show()
+        self.app.processEvents()
+        return window, engine
+
+    def test_watchlist_is_sorted_by_dragging(self):
+        from PySide6.QtCore import QPoint, Qt
+        from PySide6.QtTest import QTest
+        window, engine = self.window(list("ABCD"))
+        view, left = window.list.viewport(), Qt.MouseButton.LeftButton
+        opened = []
+        window.open = lambda entry: opened.append(entry["symbol"])
+        at = lambda i: window.list.visualItemRect(window.list.item(i)).center()
+
+        def drag(a, b):
+            QTest.mousePress(view, left, pos=at(a))
+            for k in range(1, 9):
+                QTest.mouseMove(view, at(a) + (b - at(a)) * k / 8)
+            QTest.mouseRelease(view, left, pos=b)
+        drag(0, at(2))
+        self.assertEqual((engine.watch, window._order(), opened), (list("BCAD"), list("BCAD"), []))
+        drag(3, QPoint(20, -30))        # 拖出上緣就是第一個，拖到空白處就是最後一個
+        self.assertEqual(engine.watch, list("DBCA"))
+        drag(0, QPoint(20, view.height() + 40))
+        self.assertEqual(engine.watch, list("BCAD"))
+        QTest.mouseClick(view, left, pos=at(1))
+        self.assertEqual(opened, ["C"])                 # 點一下仍是開啟
+        window.search.setText("x")
+        drag(0, at(2))
+        self.assertEqual((window._order(), engine.watch), (list("XYZ"), list("BCAD")))
+        window.search.clear()
+        self.assertEqual(window._order(), list("BCAD"))
+        engine.watch = list("BCADE")                    # 新加入的要出現
+        window.show_watch()
+        self.assertEqual(window._order(), list("BCADE"))
+        window.close()
+
+    def test_price_and_change_in_the_watchlist(self):
+        from finbaro.ui import theme
+        from finbaro.ui.window import newest
+        report = dict(date="2026-12-28", close=110.0, change=.1)
+        now, before, live = newest(report, None)
+        self.assertEqual((now, round(before, 6), live), (110, 100, False))
+        old, new = (dict(time=t, price=120.0, prev=110.0) for t in ("2026-12-28T13:30:00+08:00", "2026-12-29T10:00:00+08:00"))
+        self.assertFalse(newest(report, old)[2])
+        self.assertEqual(newest(report, new), (120, 110, True))
+        self.assertEqual(newest(None, new), (120, 110, True))
+        self.assertIsNone(newest(None, None))
+        self.assertEqual([theme.points(*v) for v in ((123.4, 28000), (-1234.5, 28000), (-1.5, 200), (.012, .5), (-.001, 200), (0, 200))],
+                         ["+123", "-1,234", "-1.50", "+0.0120", "0.00", "0.00"])
+
+    def test_accuracy_is_one_minus_the_average_error(self):
+        from finbaro.ui import theme
+        self.assertEqual(theme.accuracy(dict(trials=[1] * 5, hits=0, error=.0132)), "98.7%")
+        self.assertEqual(theme.accuracy(dict(trials=[1], hits=1, error=1.4)), "0.0%")
+        self.assertEqual(theme.accuracy(dict(trials=[], hits=0, error=None)), "尚無")
+
+    def test_past_forecasts_are_drawn_for_every_period(self):
+        from finbaro.ui.chart import ForecastChart
+        d, closes = days(700), [100 + i % 7 for i in range(700)]
+        made = {(m, d[i]): path(v) for i in forecast.needed_origins(700, "TW") + forecast.past_origins(d, "TW")
+                for m, v in zip(("chronos", "rnn", "esn", "holt"), (1.01, .97, 1.04, .9))}
+        chart = ForecastChart()
+        chart.resize(800, 320)
+        report = forecast.build_report(item("X", "X", "X", "stock", "TW"), closes, d, made)
+        for i, step in enumerate(forecast.STEPS):
+            chart.show_report(report, i)
+            chart.show_past([])
+            plain = chart.grab().toImage()
+            chart.show_past([forecast.past_lines(closes, d, made, s) for s in forecast.STEPS])
+            self.assertGreaterEqual(len([1 for row in chart.past[i] if row[0] in d[-chart.visible_count:]]), 15, step)
+            self.assertNotEqual(chart.grab().toImage(), plain)
+            for at in range(60, 800, 40):
+                chart.cursor_x = at
+                self.assertFalse(chart.grab().isNull())
+        # 對照線是 step 天前的收盤，灰線有資料時才畫
+        chart.show_bars([(a, c, c, c, c, 0) for a, c in zip(d, closes)])
+        lines = []          # 只留座標，留住畫筆會讓 Qt 中止
+        with mock.patch.object(chart, "_curve", lambda _p, points, *_: lines.append(list(points))):
+            for i, step in enumerate(forecast.STEPS):
+                chart.show_report(report, i)
+                chart.show_past([forecast.past_lines(closes, d, made, s) for s in forecast.STEPS])
+                lines.clear()
+                chart.grab()
+                rows = [r for r in chart.past[i] if r[0] in d[-chart.visible_count:]]
+                flat = [closes[d.index(r[0]) - step] for r in rows]
+                self.assertEqual([len(line) for line in lines[:4]], [len(rows)] * 4)
+                # 畫面座標與價格成直線關係，斜率為負，就代表每一點都畫在對的高度
+                ys = [y for _, y in lines[3]]
+                slope, base = np.polyfit(flat, ys, 1)
+                self.assertLess(slope, 0)
+                self.assertTrue(np.allclose(np.array(flat) * slope + base, ys))
+        chart.show_report(dict(report, entry=item("Y", "Y", "Y", "stock", "TW")), 0)
+        self.assertEqual(chart.past, [])                # 換商品時不留前一個的線
 
     def test_terms_are_asked_once_and_can_be_declined(self):
         from PySide6.QtCore import QTimer

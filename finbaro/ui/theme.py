@@ -48,9 +48,8 @@ def amount(v) -> str:
 
 
 def accuracy(horizon) -> str:
-    """採用的策略在近 5 次預報中，方向正確的比例。"""
-    trials = horizon["trials"]
-    return f"{horizon['hits'] / len(trials):.0%}" if trials else "尚無"
+    """100% 減去近 5 次預報的平均誤差。只看價格差多少，與漲跌方向是否猜對無關。"""
+    return f"{max(0.0, 1 - horizon['error']):.1%}" if horizon["trials"] else "尚無"
 
 
 def tone(value) -> str:
@@ -65,6 +64,12 @@ def percent(value) -> str:
 
 def price(value) -> str:
     return f"{value:,.0f}" if value >= 10000 else f"{value:,.2f}" if value >= 1 else f"{value:.4f}"
+
+
+def points(value, close) -> str:
+    """漲跌金額，小數位數與價格一致。"""
+    text = f"{value:+,.{0 if close >= 10000 else 2 if close >= 1 else 4}f}"
+    return text[1:] if not float(text.replace(",", "")) else text
 
 
 def short_date(iso) -> str:
