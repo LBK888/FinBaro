@@ -1,6 +1,7 @@
 """預報規則：期間定義、相關市場、近 5 次評分、選策略、換成天氣。純計算，不碰網路與模型。"""
 import math
 from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import numpy as np
 
@@ -12,9 +13,10 @@ BASE_NAME = dict(timesfm="TimesFM", chronos="Chronos-2", lstm="LSTM", rnn="RNN",
 MODEL_NAME = {m: BASE_NAME[m.rstrip("+")] for m in MODELS}
 MODE_NAME = {m: "＋相關市場" if m.endswith("+") else "只看本身" for m in MODELS}
 FULL_NAME = {m: BASE_NAME[m.rstrip("+")] + ("＋相關市場" if m.endswith("+") else "") for m in MODELS}
-LABELS = ("今日", "明日", "3 天", "一週", "一個月", "三個月")
+LONGER = ("3 天", "一週", "一個月", "三個月")
 STEPS = (1, 2, 3, 5, 21, 63)            # 交易日
 STEPS_7D = (1, 2, 3, 7, 30, 90)         # 全年無休的市場用日曆日
+NEW_YORK = ZoneInfo("America/New_York")
 CONTEXT = 512
 MIN_CONTEXT = 64
 TRIALS = 5
@@ -25,6 +27,17 @@ FLAT, STRONG = 0.05, 0.25
 
 def steps_for(market):
     return STEPS_7D if market == "7D" else STEPS
+
+
+def labels(report, now=None) -> list[str]:
+    """六個期間的名稱。前兩個是接下來兩個交易日，依現在的日期稱呼，所以要在顯示時才計算：
+    台股收盤後第一個是明日，過了午夜就成了今日，週五收盤後則是週一。"""
+    now = now or datetime.now().astimezone()
+    today, days = now.date(), [date.fromisoformat(h["target"]) for h in report["horizons"][:2]]
+    if report["entry"]["market"] == "US" and days[0] == today - timedelta(days=1) == now.astimezone(NEW_YORK).date():
+        today = days[0]         # 台灣已過午夜，美股這一天還沒結束
+    near = {-1: "昨日", 0: "今日", 1: "明日", 2: "後天"}
+    return [near.get((d - today).days, "週" + "一二三四五六日"[d.weekday()]) for d in days] + list(LONGER)
 
 
 def trial_offsets(step) -> list[int]:
@@ -130,7 +143,7 @@ def build_report(entry, closes, dates, forecasts, tw_holidays=(), currency="", p
     if not live:
         raise ValueError("沒有最新預報")
     horizons = []
-    for label, step in zip(LABELS, steps):
+    for step in steps:
         trials = {m: score(closes, dates, forecasts, m, step) for m in live}
         best = choose(trials)
         change = live[best][step - 1][1] - 1
@@ -139,7 +152,7 @@ def build_report(entry, closes, dates, forecasts, tw_holidays=(), currency="", p
         s = trials[best]
         error, naive = (float(np.mean([t[k] for t in s])) if s else None for k in ("error", "naive"))
         horizons.append(dict(
-            label=label, step=step, target=targets[step - 1].isoformat(), model=best, change=change,
+            step=step, target=targets[step - 1].isoformat(), model=best, change=change,
             low=live[best][step - 1][0] - 1, high=live[best][step - 1][2] - 1, kind=kind, strength=strength,
             trials=s, hits=sum(t["hit"] for t in s), error=error, naive=naive, agree=same, total=len(live)))
     return dict(entry=entry, date=dates[-1], close=last, change=last / closes[-2] - 1, sigma=sigma,

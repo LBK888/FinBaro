@@ -14,7 +14,7 @@ if sys.argv[1:2] == ["--worker"]:       # exe 沒有 python -m 可用，由自�
 
 import winreg  # noqa: E402
 
-from PySide6.QtCore import QLockFile, QObject, QPoint, Qt, Signal  # noqa: E402
+from PySide6.QtCore import QDate, QLockFile, QObject, QPoint, Qt, QTimer, Signal  # noqa: E402
 from PySide6.QtGui import QIcon, QPainter, QPixmap  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox  # noqa: E402
 from vnpy.event import EventEngine  # noqa: E402
@@ -26,6 +26,7 @@ from .app import FinBaroApp  # noqa: E402
 from .ui import theme  # noqa: E402
 from .ui.desktop import Peek, Tile  # noqa: E402
 from .ui.settings import SettingsDialog  # noqa: E402
+from .ui.terms import agreed  # noqa: E402
 from .ui.window import MainWindow  # noqa: E402
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -92,10 +93,8 @@ def app_icon():
 class Shell:
     """把桌面圖示、滑過面板、完整視窗接到引擎。"""
 
-    def __init__(self, app, main_engine):
-        self.app, self.main = app, main_engine
-        app.styleHints().setColorScheme(Qt.ColorScheme.Light)       # 介面是淺色，不跟隨系統的深色模式
-        self.engine = main_engine.add_app(FinBaroApp)
+    def __init__(self, app, main_engine, engine):
+        self.app, self.main, self.engine = app, main_engine, engine
         self.settings = self.engine.settings
         theme.RED_UP = self.settings["red_up"]
         self.tile, self.window = Tile(), MainWindow(self.engine)
@@ -127,6 +126,9 @@ class Shell:
         self.tile.move(self.tile.inside(QPoint(x, y)))
         self.tile.show()
         self.on_watch(self.engine.watch)
+        self.today = QDate.currentDate()
+        self.midnight = QTimer(interval=30 * 1000, timeout=self.on_date)
+        self.midnight.start()
         self.engine.start()
 
     def open(self, symbol):
@@ -143,6 +145,14 @@ class Shell:
     def on_report(self, report):
         self.window.show_report(report)
         self.on_watch(self.engine.watch)
+
+    def on_date(self):
+        """過了午夜，明日要改稱今日。"""
+        if self.today != QDate.currentDate():
+            self.today = QDate.currentDate()
+            self.on_watch(self.engine.watch)
+            if self.window.report:
+                self.window.show_report(self.window.report)
 
     def on_watch(self, symbols):
         rows = [(self.engine.catalog.find(s), self.engine.report(s)) for s in symbols]
@@ -202,7 +212,12 @@ def main():
         return 0        # 已經在執行
     SETTINGS["log.console"] = False
     main_engine = MainEngine(EventEngine())
-    shell = Shell(app, main_engine)
+    app.styleHints().setColorScheme(Qt.ColorScheme.Light)       # 介面是淺色，不跟隨系統的深色模式
+    engine = main_engine.add_app(FinBaroApp)
+    if not agreed(engine.settings):
+        main_engine.close()
+        return 0
+    shell = Shell(app, main_engine, engine)
     app.shell = shell
     code = app.exec()
     main_engine.close()

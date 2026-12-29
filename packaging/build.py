@@ -1,4 +1,4 @@
-"""封裝成 Windows 程式：在乾淨環境執行 python packaging/build.py，產物在 dist/。需要 7-Zip。
+"""封裝成 Windows 程式：在乾淨環境執行 python packaging/build.py，產物是 dist/FinBaro-win64.exe。需要 7-Zip。
 
 不含任何模型權重。TimesFM 的授權禁止轉散布，Chronos-2 由程式第一次啟動時下載。
 """
@@ -85,7 +85,7 @@ def main():
     WORK.mkdir(exist_ok=True)
     icon(WORK / "finbaro.ico")
     subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--windowed", "--name", "FinBaro",
-                    "--icon", str(WORK / "finbaro.ico"), "--distpath", str(ROOT / "dist"), "--workpath", str(WORK), "--specpath", str(WORK),
+                    "--icon", str(WORK / "finbaro.ico"), "--distpath", str(WORK / "app"), "--workpath", str(WORK), "--specpath", str(WORK),
                     "--paths", str(ROOT), "--hidden-import", "finbaro.worker", "--hidden-import", "finbaro.classic",
                     "--hidden-import", "vnpy_sqlite", "--collect-data", "vnpy",
                     "--collect-submodules", "timesfm3.torch", "--collect-submodules", "chronos",
@@ -93,12 +93,13 @@ def main():
                     "--exclude-module", "tkinter", "--exclude-module", "matplotlib", "--exclude-module", "IPython",
                     "--exclude-module", "timesfm3.mlx", "--exclude-module", "kernels", "--exclude-module", "torch.utils.tensorboard",
                     str(ROOT / "FinBaro.pyw")], check=True)
-    out = ROOT / "dist" / "FinBaro"
+    out = WORK / "app" / "FinBaro"          # 不放在 dist/，免得刪到正在執行的程式
     (out / "LICENSE.txt").write_text((ROOT / "LICENSE").read_text("utf8"), encoding="utf8")
     notices(out / "THIRD-PARTY-LICENSES.txt")
     shutil.copytree(ROOT / "packaging" / "licenses", out / "licenses", dirs_exist_ok=True)
     print("OK", out, f"{sum(f.stat().st_size for f in out.rglob('*') if f.is_file()) / 2 ** 20:,.0f} MB")
     check(out / "FinBaro.exe")
+    (ROOT / "dist").mkdir(exist_ok=True)
     pack(out, ROOT / "dist" / "FinBaro-win64.exe")
 
 

@@ -159,10 +159,15 @@ def esn(y, horizon, leak=.3, forget=.998):
 
 
 # RNN、LSTM：每條序列各訓練一個小網路，只看得到起算日以前的資料 ----------------------
+def marks_for(horizon) -> list[int]:
+    """網路直接預測的天數。其餘日子由相鄰兩點內插，不是獨立的預報。"""
+    return [h for h in (1, 2, 3, 5, 10, 21, 42, 63, 90) if h < horizon] + [horizon]
+
+
 def recurrent(y, horizon, cell, related=None, hidden=12, span=20, epochs=40):
     """y (J, T)；related (J, K, T) 是相關市場的對數價格。直接預測數個期間，中間以線性內插。"""
     import torch
-    marks = [h for h in (1, 2, 3, 5, 10, 21, 42, 63, 90) if h < horizon] + [horizon]
+    marks = marks_for(horizon)
     r = np.diff(y, axis=1)
     sigma = r.std(1, keepdims=True) + 1e-9
     feats = [r / sigma]

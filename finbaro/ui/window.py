@@ -9,10 +9,10 @@ from PySide6.QtWidgets import (QAbstractButton, QButtonGroup, QFrame, QGridLayou
                                QStyledItemDelegate, QVBoxLayout, QWidget)
 
 from ..catalog import KIND_LABEL
-from ..forecast import FULL_NAME, MODE_NAME, MODEL_NAME
+from ..forecast import FULL_NAME, MODE_NAME, MODEL_NAME, labels
 from ..quotes import NAMES
 from . import theme
-from .chart import ForecastChart, OddChart, QuarterBars
+from .chart import AHEAD, ForecastChart, OddChart, QuarterBars
 from .theme import draw_weather, font
 
 Bold = QFont.Weight.DemiBold
@@ -61,7 +61,7 @@ class LinkButton(QPushButton):
 
 
 class RowDelegate(QStyledItemDelegate):
-    """關注清單顯示今日天氣；搜尋結果顯示加入或已關注。"""
+    """關注清單顯示下一個交易日的天氣；搜尋結果顯示加入或已關注。"""
 
     def __init__(self, window):
         super().__init__(window)
@@ -419,8 +419,8 @@ class MainWindow(QWidget):
             self.message.setText(report.get("error") or "模型預報中，第一次約需一分鐘")
             self.body.setCurrentIndex(0)
             return
-        for card, h in zip(self.cards, report["horizons"]):
-            card.set_data(h)
+        for card, h, name in zip(self.cards, report["horizons"], labels(report)):
+            card.set_data(dict(h, label=name))
         fresh = self.report is None or self.report["entry"]["symbol"] != self.symbol or self.report["date"] != report["date"]
         self.report = report
         self._header()
@@ -460,7 +460,7 @@ class MainWindow(QWidget):
         self.chart.show_report(self.report, i)
         h = self.report["horizons"][i]
         trials = h["trials"]
-        text = f'{h["label"]}採用 {FULL_NAME[h["model"]]}'
+        text = f'{labels(self.report)[i]}採用 {FULL_NAME[h["model"]]}'
         if trials:
             text += f'：近 {len(trials)} 次預報，方向對 {h["hits"]} 次（準確率 {theme.accuracy(h)}），平均誤差 {h["error"] * 100:.1f}%。'
             if h["error"] >= h["naive"]:
@@ -471,6 +471,8 @@ class MainWindow(QWidget):
             text += f'{h["total"]} 種策略中有 {h["agree"]} 種同方向。'
         if h["model"].endswith("+") and self.report["partners"]:
             text += f'參考市場：{"、".join(self.report["partners"])}。'
+        if h["step"] < AHEAD:
+            text += "空心點是同一策略再往後的預報，不在上述準確率內。"
         self.why.setText(text)
 
     def _buttons(self):

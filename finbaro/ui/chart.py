@@ -6,10 +6,22 @@ from PySide6.QtCore import QLineF, QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
 
+from ..classic import marks_for
 from ..forecast import MODEL_NAME
 from . import theme
 
 HISTORY = (30, 30, 30, 45, 90, 160)        # 期間越長，往回看的歷史越多
+AHEAD = 10                                  # 期間再短也至少畫出未來 10 天
+
+
+def forecast_points(model, total, view, step, slot) -> list[int]:
+    """要畫成圓點的天數。太擠時隔幾天畫一點，所選期間一定保留。"""
+    if model.rstrip("+") in ("lstm", "rnn"):        # 中間是內插的，只標真正預測的日子
+        days = [d for d in marks_for(total) if d <= view]
+    else:
+        gap = next((g for g in (1, 2, 5, 10) if g * slot >= 9), 21)
+        days = [d for d in range(1, view + 1) if d % gap == 0]
+    return sorted({*days, step})
 
 
 def nice_ticks(low, high, count=4):
@@ -45,7 +57,7 @@ def average(values, n) -> list:
 
 class ForecastChart(QWidget):
     """實際價格與預報。滾輪縮放時間範圍，按住拖曳看更早，按兩下還原。"""
-    LEFT, RIGHT, TOP, BOTTOM = 62, 118, 26, 30
+    LEFT, RIGHT, TOP, BOTTOM = 62, 118, 26, 46
     DEFAULT = dict(day=60, week=60, month=36)
     MA = ((5, "#E08A1E"), (20, "#2F55D4"), (60, "#8A4FC4"))
 
@@ -147,7 +159,8 @@ class ForecastChart(QWidget):
         end = len(every) - self.back
         begin = max(0, end - self.visible_count)
         bars, ahead = every[begin:end], self.back == 0       # 往前拖曳時不畫預報
-        last, step, main = r["close"], h["step"] if ahead else 0, h["model"]
+        last, main = r["close"], h["model"]
+        step = min(max(h["step"], AHEAD), len(r["paths"][main])) if ahead else 0     # 畫到第幾天，可能比所選期間長
         paths = {m: [[last] * 3] + [[last * v for v in q] for q in path[:step]] for m, path in r["paths"].items()} if ahead else {}
         now = self.today() if line and ahead else None
         highs = [b[4] if line else b[2] for b in bars]
@@ -169,8 +182,8 @@ class ForecastChart(QWidget):
         whole = QRectF(self.LEFT, self.TOP, self.width() - self.LEFT - self.RIGHT, self.height() - self.TOP - self.BOTTOM)
         area = QRectF(whole.x(), whole.y(), whole.width(), whole.height() * (.74 if volume else 1))
         n = len(bars)
-        # 短期間的預報段至少占四分之一寬度，否則一天的預報會擠成一點
-        split = min(1 - step / (n + step), .75) if ahead else 1
+        # 預報段至少占四成寬度，才放得下逐日的點
+        split = min(1 - step / (n + step), .58) if ahead else 1
         slot = area.width() * split / (n if not line else max(n - 1, 1))
         edge = area.x() + area.width() * split
 
@@ -182,7 +195,8 @@ class ForecastChart(QWidget):
         def y(v):
             return area.bottom() - (v - low) / (high - low) * area.height()
 
-        self._axes(p, area, whole, x, y, low, high, bars, r["targets"][:step], n, edge if ahead else None)
+        dots = forecast_points(main, len(r["paths"][main]), step, h["step"], (area.right() - edge) / step) if ahead else []
+        self._axes(p, area, whole, x, y, low, high, bars, n, edge if ahead else None)
         up, down = theme.rise(), theme.fall()
         if line:
             for rising, color in ((True, up), (False, down)):
@@ -198,16 +212,17 @@ class ForecastChart(QWidget):
                 self._volume(p, bars, begin, end, every, x, slot, QRectF(whole.x(), area.bottom() + 10, whole.width(), whole.bottom() - area.bottom() - 10), up, down)
             self._legend(p, [(f"MA{n}", color) for n, color, row in averages if any(v is not None for v in row)])
         if ahead:
-            self._forecast(p, area, x, y, edge, n, step, paths, main, h)
+            self._forecast(p, area, x, y, edge, n, paths, main, h, dots, r["targets"])
+            self._days(p, whole, x, n, dots, paths[main], last, h["step"], r["targets"])
         if now and step:
             at = QPointF(x(n), y(now[4]))
             p.setPen(QPen(QColor(theme.CARD), 2))
             p.setBrush(QColor(up if now[4] >= last else down))
             p.drawEllipse(at, 6, 6)
         if self.cursor_x is not None and area.x() <= self.cursor_x <= area.right() and not self.drag:
-            self._readout(p, area, whole, x, y, bars, every, begin, r["targets"][:step], paths.get(main), n)
+            self._readout(p, area, whole, x, y, bars, every, begin, r["targets"][:step], paths.get(main), n, last)
 
-    def _axes(self, p, area, whole, x, y, low, high, bars, targets, n, edge):
+    def _axes(self, p, area, whole, x, y, low, high, bars, n, edge):
         p.setFont(theme.font(11))
         for t in nice_ticks(low, high):
             p.setPen(QPen(QColor(theme.LINE), 1))
@@ -225,11 +240,26 @@ class ForecastChart(QWidget):
         for k in range(1, int(room // 150) + 1):        # 中間每隔約 150px 標一個日期
             i = round((n - 1) * k / (int(room // 150) + 1))
             labels.append((x(i) - 50, Qt.AlignmentFlag.AlignHCenter, name(bars[i][0])))
-        labels.append((x(n - 1) - 50, Qt.AlignmentFlag.AlignHCenter, name(bars[-1][0])))
-        if targets:
-            labels.append((area.right() - 100, Qt.AlignmentFlag.AlignRight, name(targets[-1])))
+        # 靠右對齊，把右邊留給預報的日期
+        labels.append((x(n - 1) - 104, Qt.AlignmentFlag.AlignRight, name(bars[-1][0])))
         for at, align, text in labels:
             p.drawText(QRectF(at, whole.bottom() + 8, 100, 18), align, text)
+
+    @staticmethod
+    def _days(p, whole, x, n, dots, fan, last, step, targets):
+        """預報日期與預估漲跌。空間有限，所選期間優先，其餘放得下才標。"""
+        shown = [step]
+        for d in reversed(dots):
+            if x(n - 1 + d) - x(n) >= 26 and all(abs(x(n - 1 + d) - x(n - 1 + o)) >= 50 for o in shown):
+                shown.append(d)
+        for d in shown:
+            change = fan[d][1] / last - 1
+            at = x(n - 1 + d) - 30
+            p.setFont(theme.font(11, QFont.Weight.DemiBold if d == step else QFont.Weight.Normal))
+            p.setPen(QColor(theme.INK if d == step else theme.MUTED))
+            p.drawText(QRectF(at, whole.bottom() + 8, 60, 16), Qt.AlignmentFlag.AlignHCenter, theme.short_date(targets[d - 1]))
+            p.setPen(QColor(theme.tone(change)))
+            p.drawText(QRectF(at, whole.bottom() + 24, 60, 16), Qt.AlignmentFlag.AlignHCenter, theme.percent(change))
 
     @staticmethod
     def _curve(p, points, color, width=1.4):
@@ -270,8 +300,9 @@ class ForecastChart(QWidget):
             p.drawText(QPointF(at, 14), text)
             at += p.fontMetrics().horizontalAdvance(text) + 12
 
-    def _forecast(self, p, area, x, y, edge, n, step, paths, main, h):
-        """採用的策略畫成彩色線與 80% 區間，其他候選是灰線。"""
+    def _forecast(self, p, area, x, y, edge, n, paths, main, h, dots, targets):
+        """採用的策略畫成彩色線與 80% 區間，其他候選是灰線。超過所選期間的點是空心。"""
+        step = h["step"]
         at = lambda i: x(n - 1 + i) if i else edge
         fan = paths[main]
         color = QColor(theme.tone(h["change"]) if h["kind"] != "cloud" else theme.MUTED)
@@ -286,19 +317,24 @@ class ForecastChart(QWidget):
             if m != main:
                 self._curve(p, [(at(i), y(q[1])) for i, q in enumerate(path)], "#B4BFCC", 1.1)
         self._curve(p, [(at(i), y(q[1])) for i, q in enumerate(fan)], color, 2.6)
-        finish = y(fan[-1][1])
+        for d in dots:
+            if d != step:
+                p.setPen(QPen(color, 1.4))
+                p.setBrush(color if d < step else QColor(theme.CARD))
+                p.drawEllipse(QPointF(at(d), y(fan[d][1])), 2.6, 2.6)
         p.setPen(QPen(QColor(theme.CARD), 2))
         p.setBrush(color)
-        p.drawEllipse(QPointF(at(step), finish), 5, 5)
+        p.drawEllipse(QPointF(at(step), y(fan[step][1])), 5.5, 5.5)
+        finish = y(fan[-1][1])
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.setPen(color)
-        lines = [MODEL_NAME[main]] + (["＋相關市場"] if main.endswith("+") else []) + [theme.price(fan[-1][1])]
+        lines = [MODEL_NAME[main]] + (["＋相關市場"] if main.endswith("+") else []) + [f"{theme.short_date(targets[step - 1])}  {theme.price(fan[step][1])}"]
         half = 9 * len(lines)
         middle = max(area.y() + half, min(area.bottom() - half, finish))
         p.setFont(theme.font(12, QFont.Weight.DemiBold))
         p.drawText(QRectF(area.right() + 12, middle - half, self.RIGHT - 14, 2 * half), Qt.AlignmentFlag.AlignVCenter, "\n".join(lines))
 
-    def _readout(self, p, area, whole, x, y, bars, every, begin, targets, fan, n):
+    def _readout(self, p, area, whole, x, y, bars, every, begin, targets, fan, n, last):
         i = min(range(n + len(targets)), key=lambda j: abs(x(j) - self.cursor_x))
         if i < n:
             d, o, h, l, c, v = bars[i]
@@ -310,7 +346,7 @@ class ForecastChart(QWidget):
                 lines += [f"量 {theme.amount(v)}"] if v else []
         else:
             low, value, high = fan[i - n + 1]
-            lines = [f"{targets[i - n].replace('-', '/')} 預報", theme.price(value), f"{theme.price(low)} – {theme.price(high)}"]
+            lines = [f"{targets[i - n].replace('-', '/')} 預報", f"{theme.price(value)}  {theme.percent(value / last - 1)}", f"{theme.price(low)} – {theme.price(high)}"]
         p.setPen(QPen(QColor(theme.FAINT), 1))
         p.drawLine(QPointF(x(i), area.y()), QPointF(x(i), whole.bottom()))
         p.setBrush(QColor(theme.INK))

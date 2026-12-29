@@ -116,9 +116,23 @@ class Scoring(unittest.TestCase):
         for off in forecast.trial_offsets(63):
             key = self.dates[699 - off]
             made[("timesfm", key)], made[("chronos", key)] = path(.9), path(1.05)
-        chosen = {h["label"]: h["model"] for h in
-                  forecast.build_report(self.entry, self.closes, self.dates, made)["horizons"]}
-        self.assertEqual((chosen["今日"], chosen["三個月"]), ("timesfm", "chronos"))
+        chosen = [h["model"] for h in forecast.build_report(self.entry, self.closes, self.dates, made)["horizons"]]
+        self.assertEqual((chosen[0], chosen[-1]), ("timesfm", "chronos"))
+
+    def test_near_days_are_named_by_the_calendar(self):
+        from datetime import datetime, timedelta, timezone
+        taipei = timezone(timedelta(hours=8))
+        def names(now, first, second, market="TW"):
+            report = dict(entry=dict(market=market), horizons=[dict(target=first), dict(target=second)])
+            return forecast.labels(report, datetime.fromisoformat(now).replace(tzinfo=taipei))[:2]
+        self.assertEqual(names("2026-12-29T14:20", "2026-12-30", "2026-12-31"), ["明日", "後天"])       # 收盤後
+        self.assertEqual(names("2026-12-30T00:01", "2026-12-30", "2026-12-31"), ["今日", "明日"])       # 過了午夜
+        self.assertEqual(names("2026-12-25T14:00", "2026-12-28", "2026-12-29"), ["週一", "週二"])       # 週五收盤後
+        self.assertEqual(names("2026-12-27T09:00", "2026-12-28", "2026-12-29"), ["明日", "後天"])
+        self.assertEqual(names("2026-12-30T02:00", "2026-12-29", "2026-12-30", "US"), ["今日", "明日"])  # 美股盤中
+        self.assertEqual(names("2026-12-30T07:00", "2026-12-30", "2026-12-31", "US"), ["今日", "明日"])  # 美股收盤後
+        self.assertEqual(names("2026-12-30T15:00", "2026-12-29", "2026-12-30"), ["昨日", "今日"])       # 還沒更新
+        self.assertEqual(len(forecast.labels(forecast.build_report(self.entry, self.closes, self.dates, self.both(1.01, .99)))), 6)
 
     def test_works_with_one_model(self):
         made = {k: v for k, v in self.both(1.01, .99).items() if k[0] == "chronos"}
@@ -528,6 +542,36 @@ class Interface(unittest.TestCase):
         self.assertEqual((len(clicks), len(moves)), (1, 1))
 
 
+    def test_terms_are_asked_once_and_can_be_declined(self):
+        from PySide6.QtCore import QTimer
+        from finbaro.ui import terms
+        with tempfile.TemporaryDirectory() as folder:
+            store = Store(Path(folder) / "x.db")
+            chosen = settings.Settings(store)
+            def answer(button):
+                QTimer.singleShot(0, lambda: getattr(self.app.activeModalWidget(), button).click())
+                return terms.agreed(chosen)
+            self.assertFalse(answer("no"))
+            self.assertEqual(chosen["terms"], 0)
+            self.assertTrue(answer("yes"))
+            with mock.patch.object(terms, "Terms", side_effect=AssertionError("不該再問")):
+                self.assertTrue(terms.agreed(chosen))
+            with mock.patch.object(terms, "VERSION", terms.VERSION + 1):       # 內容改版要重新同意
+                self.assertFalse(answer("no"))
+            store.close()
+
+    def test_peek_heads_follow_the_calendar(self):
+        from finbaro.ui.desktop import Peek, Tile
+        today = datetime.now().date()
+        def row(market, *ahead):
+            days = [dict(target=(today + timedelta(days=d)).isoformat()) for d in ahead]
+            return item(market, market, market, "index", market), dict(entry=dict(market=market), horizons=days)
+        peek = Peek(Tile())
+        peek.rows = [row("TW", 1, 2)]
+        self.assertEqual(peek.heads()[:3], ("明日", "後天", "3天"))
+        peek.rows = [row("TW", 1, 2), row("US", 0, 1), (item("X", "X", "X", "stock", "US"), None)]
+        self.assertEqual(peek.heads()[:3], ("1天", "2天", "3天"))
+
     def test_tile_takes_turns_but_waits_while_open(self):
         from finbaro.ui.desktop import STAY, Tile
         tile = Tile()
@@ -576,6 +620,26 @@ class Interface(unittest.TestCase):
         for mode in ("day", "week", "month"):
             chart.set_mode(mode)
             self.assertGreaterEqual(wheel(120, 20), 10)
+
+
+    def test_forecast_shows_several_future_days(self):
+        from finbaro.ui.chart import ForecastChart, forecast_points
+        self.assertEqual(forecast_points("holt", 63, 10, 1, 24), list(range(1, 11)))
+        self.assertEqual(forecast_points("chronos+", 63, 63, 63, 4), [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 63])
+        self.assertEqual(forecast_points("lstm+", 63, 10, 1, 24), [1, 2, 3, 5, 10])        # 內插的日子不標
+        self.assertEqual(forecast_points("rnn", 90, 10, 7, 24), [1, 2, 3, 5, 7, 10])       # 所選期間一定保留
+        for market, long in (("TW", 63), ("7D", 90)):
+            d = days(700)
+            made = {("holt", d[i]): [[.99, 1.01, 1.03]] * long for i in forecast.needed_origins(700, market)}
+            report = forecast.build_report(item("X", "X", "X", "stock", market), [100 + i % 7 for i in range(700)], d, made)
+            chart = ForecastChart()
+            for width in (420, 900):
+                chart.resize(width, 300)
+                for i in range(6):
+                    chart.show_report(report, i)
+                    for at in range(60, width, 40):       # 游標移過每個區段都不能出錯
+                        chart.cursor_x = at
+                        self.assertFalse(chart.grab().isNull())
 
 
 if __name__ == "__main__":

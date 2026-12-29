@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QFil
 
 from .. import __version__, llm, quotes, weights
 from . import theme
+from .terms import Terms
 from .window import Bold, clear, label
 
 SERVICES = (("fugle", "富果 Fugle", "https://developer.fugle.tw/"), ("finnhub", "Finnhub", "https://finnhub.io/register"),
@@ -163,6 +164,10 @@ class SettingsDialog(QDialog):
         more.clicked.disconnect()
         more.clicked.connect(about)
         line.addWidget(more)
+        terms = link("使用者同意書", "")
+        terms.clicked.disconnect()
+        terms.clicked.connect(lambda: Terms(self, review=True).exec())
+        line.addWidget(terms)
         line.addStretch()
         box.addLayout(line)
         box.addStretch()
