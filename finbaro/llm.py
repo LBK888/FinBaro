@@ -1,32 +1,23 @@
-"""用本機 LLM 整理新聞。同一個模型已在本機執行時直接共用，否則記憶體足夠才自行啟動，閒置後關閉。"""
+"""用 LLM 整理新聞：本地模型檔、Ollama、OpenRouter 或任何 OpenAI 相容服務。
+
+本地模型檔已在本機執行時直接共用，否則記憶體足夠才自行啟動，閒置後關閉。
+"""
 import ctypes
 import json
-import shutil
 import socket
 import subprocess
 import threading
 import time
 from pathlib import Path
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 import psutil
 
-from . import ROOT
-
-# 本機路徑寫在不進版控的 finbaro.local.json：{"llm_model": "....gguf", "llama_server": ["...exe", ...]}
-# 沒有這個檔案時，新聞改用規則整理。
-def _local() -> dict:
-    try:
-        return json.loads((ROOT / "finbaro.local.json").read_text("utf-8-sig"))
-    except (OSError, ValueError):
-        return {}
-
-
-CONFIG = _local()
-MODEL = Path(CONFIG["llm_model"]) if CONFIG.get("llm_model") else None
-SERVERS = [*CONFIG.get("llama_server", []), shutil.which("llama-server")]
+OPENROUTER = "https://openrouter.ai/api/v1"
+BY = dict(local="本地 AI", ollama="Ollama", openrouter="OpenRouter", openai="自訂 AI 服務")
 IDLE = 180
+ROOM = 6000                # 會先思考的模型需要較多字數，太少會還沒回答就結束
 SPARE = 8 * 2 ** 30        # 自行啟動後仍要留給其他程式的記憶體
 HIDE = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -53,10 +44,8 @@ class Unavailable(Exception):
     pass
 
 
-def running_server() -> str | None:
+def running_server(model: Path) -> str | None:
     """找出本機已載入同一個模型檔的 llama-server。"""
-    if not MODEL:
-        return None
     for p in psutil.process_iter(["name"]):
         if "llama-server" not in (p.info["name"] or "").lower():
             continue
@@ -65,7 +54,7 @@ def running_server() -> str | None:
         except psutil.Error:
             continue
         value = lambda *names: next((args[i + 1] for i, a in enumerate(args[:-1]) if a in names), "")
-        if Path(value("-m", "--model")).name.lower() == MODEL.name.lower():
+        if Path(value("-m", "--model")).name.lower() == model.name.lower():
             url = f"http://127.0.0.1:{value('--port') or 8080}"
             if healthy(url):
                 return url
@@ -89,16 +78,44 @@ def gpu_free() -> int:
         return 0
 
 
+def post(url, body, key="", timeout=180):
+    headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {key}"} if key else {})}
+    with urlopen(Request(url, json.dumps(body).encode(), headers), timeout=timeout) as r:
+        return json.load(r)
+
+
+def base_url(url) -> str:
+    """接受 https://host、https://host/v1 或完整的 chat/completions 網址。"""
+    url = url.strip().rstrip("/").removesuffix("/chat/completions")
+    if not url.startswith(("http://", "https://")):
+        raise Unavailable("網址要以 http:// 或 https:// 開頭")
+    return url if url.count("/") > 2 else url + "/v1"
+
+
+def ollama_models(url) -> list[str]:
+    with urlopen(url.rstrip("/") + "/api/tags", timeout=5) as r:
+        return [m["name"] for m in json.load(r).get("models", [])]
+
+
+def parse(text) -> dict:
+    """有些模型會在 JSON 前後加上說明或思考內容。"""
+    text = text.rsplit("</think>", 1)[-1]
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end < start:
+        raise ValueError("回覆中沒有 JSON")
+    return json.loads(text[start:end + 1])
+
+
 def validate(doc, count) -> dict:
     """只留下引用得到來源的重點。"""
     points = []
-    for p in doc["points"]:
-        refs = sorted({r for r in p["refs"] if 1 <= r <= count})
+    for p in doc["points"][:4]:
+        refs = sorted({r for r in p["refs"] if isinstance(r, int) and 1 <= r <= count})
         if refs and p["text"].strip():
-            points.append(dict(text=p["text"].strip(), impact=p["impact"], refs=refs))
+            points.append(dict(text=p["text"].strip()[:200], impact=p["impact"] if p["impact"] in ("利多", "利空") else "觀察", refs=refs))
     if not points or not doc["summary"].strip():
         raise ValueError("LLM 沒有回傳可用的重點")
-    return dict(by="llm", tone=doc["tone"], summary=doc["summary"].strip(), points=points)
+    return dict(by="llm", tone=doc["tone"] if doc["tone"] in ("偏多", "偏空") else "中性", summary=doc["summary"].strip()[:400], points=points)
 
 
 def tie_to_me(process):
@@ -117,25 +134,38 @@ def tie_to_me(process):
     return job          # 故意不關閉，主程式結束時由系統回收
 
 
-class LocalLLM:
-    def __init__(self):
+class LLM:
+    def __init__(self, settings):
+        self.settings = settings
         self.lock = threading.Lock()
         self.process, self.url, self.used, self.closed = None, None, 0.0, False
+
+    @property
+    def enabled(self) -> bool:
+        return self.settings["llm"] != "off"
+
+    @property
+    def tag(self) -> str:
+        """換服務或模型後，舊的整理不沿用。"""
+        kind = self.settings["llm"]
+        return f"{kind}:{Path(self.settings['llm_model']).name if kind == 'local' else self.settings[kind + '_model'] if kind != 'off' else ''}"
 
     def _start(self) -> str:
         if self.closed:
             raise Unavailable("程式正在結束")
-        exe = next((p for p in SERVERS if p and Path(p).exists()), None)
-        if not exe or not MODEL or not MODEL.exists():
-            raise Unavailable("找不到本地模型或 llama-server")
-        if gpu_free() + psutil.virtual_memory().available < MODEL.stat().st_size + SPARE:
+        exe, model = Path(self.settings["llama_server"]), Path(self.settings["llm_model"])
+        if not model.is_file():
+            raise Unavailable("找不到模型檔")
+        if not exe.is_file():
+            raise Unavailable("找不到 llama-server.exe")
+        if gpu_free() + psutil.virtual_memory().available < model.stat().st_size + SPARE:
             raise Unavailable("記憶體不足，暫不載入本地模型")
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
         # GPU 層數交給 llama.cpp 依剩餘顯示記憶體自動決定
         self.process = subprocess.Popen(
-            [exe, "-m", str(MODEL), "--host", "127.0.0.1", "--port", str(port), "-c", "8192", "-np", "1"],
+            [str(exe), "-m", str(model), "--host", "127.0.0.1", "--port", str(port), "-c", "8192", "-np", "1"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=HIDE)
         tie_to_me(process := self.process)
         url = f"http://127.0.0.1:{port}"
@@ -151,23 +181,70 @@ class LocalLLM:
     def digest(self, entry, items) -> dict:
         lines = [f"[{i}] {n['time'][:10]} {n['source']}｜{n['title']}" + (f"｜{n['text']}" if n["text"] else "")
                  for i, n in enumerate(items, 1)]
-        body = dict(messages=[dict(role="system", content=SYSTEM),
-                              dict(role="user", content=f"商品：{entry['name']}（{entry['code']}）\n\n" + "\n".join(lines))],
-                    temperature=0.2, max_tokens=1600, chat_template_kwargs=dict(reasoning_effort="low"),
-                    response_format=dict(type="json_schema", json_schema=dict(name="digest", schema=SCHEMA)))
+        messages = [dict(role="system", content=SYSTEM),
+                    dict(role="user", content=f"商品：{entry['name']}（{entry['code']}）\n\n" + "\n".join(lines))]
+        return validate(parse(self.ask(messages)), len(items)) | dict(service=BY[self.settings["llm"]])
+
+    def ask(self, messages, schema=SCHEMA, limit=1600) -> str:
+        kind, option = self.settings["llm"], self.settings
+        if kind == "off":
+            raise Unavailable("沒有啟用 AI 整理")
+        try:
+            if kind == "local":
+                return self._ask_local(messages, schema, limit)
+            if kind == "ollama":
+                if not option["ollama_model"]:
+                    raise Unavailable("還沒選擇 Ollama 模型")
+                body = dict(model=option["ollama_model"], messages=messages, stream=False, options=dict(temperature=.2, num_ctx=12288, num_predict=ROOM))
+                return post(option["ollama_url"].rstrip("/") + "/api/chat", body | (dict(format=schema) if schema else {}))["message"]["content"]
+            url = OPENROUTER if kind == "openrouter" else base_url(option["openai_url"])
+            model = option[kind + "_model"]
+            if not model:
+                raise Unavailable("還沒填模型名稱")
+            return self._ask_openai(url, option.secret(kind), dict(model=model), messages, schema, ROOM)
+        except HTTPError as e:
+            reason = {401: "金鑰無效", 402: "額度不足", 403: "這組金鑰沒有權限", 404: "找不到這個模型或網址", 429: "超過用量上限"}.get(e.code, f"服務回應錯誤 {e.code}")
+            raise Unavailable(reason) from e
+        except (URLError, TimeoutError, OSError) as e:
+            raise Unavailable(f"{BY[kind]}沒有回應") from e
+        except (KeyError, IndexError, TypeError) as e:
+            raise Unavailable(f"{BY[kind]}的回覆格式不符") from e
+
+    @staticmethod
+    def _ask_openai(url, key, extra, messages, schema, limit) -> str:
+        body = dict(messages=messages, temperature=.2, max_tokens=limit) | extra
+        form = dict(response_format=dict(type="json_schema", json_schema=dict(name="digest", schema=schema))) if schema else {}
+        try:
+            reply = post(url + "/chat/completions", body | form, key)
+        except HTTPError as e:
+            if e.code not in (400, 422):
+                raise
+            # 不是每個模型都支援指定格式、溫度或字數上限。改用文字說明格式，只送必要的欄位再試一次
+            if schema:
+                hint = "\n\n只輸出一個符合此 JSON Schema 的 JSON 物件：" + json.dumps(schema, ensure_ascii=False)
+                messages = [dict(messages[0], content=messages[0]["content"] + hint), *messages[1:]]
+            reply = post(url + "/chat/completions", extra | dict(messages=messages), key)
+        text = reply["choices"][0]["message"].get("content")
+        if not text:
+            raise Unavailable("模型沒有回覆內容，可能是思考過久，請換一個模型")
+        return text
+
+    def _ask_local(self, messages, schema, limit) -> str:
         with self.lock:
             mine = self.process and self.process.poll() is None
-            url = self.url if mine else running_server() or self._start()
-            self.url, self.used = url, time.time()
+            self.url = self.url if mine else running_server(Path(self.settings["llm_model"])) or self._start()
+            self.used = time.time()
             try:
-                req = Request(url + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
-                with urlopen(req, timeout=180) as r:
-                    reply = json.load(r)
-            except (URLError, TimeoutError, OSError) as e:
-                raise Unavailable(f"本地模型沒有回應：{e}") from e
+                return self._ask_openai(self.url + "/v1", "", dict(chat_template_kwargs=dict(reasoning_effort="low")), messages, schema, limit)
             finally:
                 self.used = time.time()
-        return validate(json.loads(reply["choices"][0]["message"]["content"]), len(items))
+
+    def test(self) -> str:
+        begin = time.time()
+        text = self.ask([dict(role="user", content="請只回覆：可以")], schema=None, limit=300)
+        if not text.strip():
+            raise Unavailable("連得上，但模型沒有回覆內容")
+        return f"連線成功，回應時間 {time.time() - begin:.1f} 秒"
 
     def reap(self):
         """閒置就釋放記憶體。只會關閉自己啟動的服務。"""

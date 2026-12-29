@@ -26,20 +26,25 @@ def parse_chart(result, now) -> tuple[dict, list[tuple]]:
     day = lambda ts: datetime.fromtimestamp(ts + offset, timezone.utc).date()
     period = meta["currentTradingPeriod"]["regular"]
     open_day = day(period["start"]) if now < period["end"] + SETTLE else None
-    rows = {}
+    rows, gap = {}, None
     for i, ts in enumerate(result.get("timestamp", [])):
         d = day(ts)
         o, h, l, c, v = (quote_[k][i] for k in ("open", "high", "low", "close", "volume"))
         if c is None and day(meta["regularMarketTime"]) == d:
             c = meta["regularMarketPrice"]      # 指數收盤有時晚一步填入，摘要已有同日收盤
-        if not c or c <= 0 or (open_day and d >= open_day):
+        if open_day and d >= open_day:
+            continue
+        if not c or c <= 0:
+            gap = d
             continue
         rows[d] = (d, o or c, h or c, l or c, c, v or 0)
     events = result.get("events", {})
     info = dict(currency=meta.get("currency", ""), type=meta.get("instrumentType", ""),
                 name=meta.get("longName") or meta.get("shortName") or meta["symbol"],
                 dividends=[(day(e["date"]).isoformat(), e["amount"]) for e in events.get("dividends", {}).values()])
-    return info, [rows[d] for d in sorted(rows)]
+    out = [rows[d] for d in sorted(rows)]
+    info["gap"] = gap.isoformat() if gap and out and gap > out[-1][0] else ""     # 最近一天的收盤來源還沒補上
+    return info, out
 
 
 class FreeDatafeed(BaseDatafeed):
@@ -57,6 +62,12 @@ class FreeDatafeed(BaseDatafeed):
             interval="1d", period1=int(req.start.timestamp()), period2=int((req.end or datetime.now()).timestamp()),
             events="div,splits"))
         info, rows = parse_chart(doc["chart"]["result"][0], time.time())
+        if gap := info.pop("gap"):
+            # 新的一天開盤後，指數前一天的收盤常會暫時消失，但當日摘要的「前收」是對的
+            meta = get_json(CHART + quote(req.symbol), dict(interval="1d", range="1d"))["chart"]["result"][0]["meta"]
+            prev = meta.get("chartPreviousClose") or 0
+            if prev > 0 and abs(prev / rows[-1][4] - 1) > 1e-6:       # 相同代表那天休市
+                rows.append((datetime.fromisoformat(gap).date(), prev, prev, prev, prev, 0))
         self.info[req.symbol] = info
         return [BarData(gateway_name="YAHOO", symbol=req.symbol, exchange=req.exchange, interval=Interval.DAILY,
                         datetime=datetime(d.year, d.month, d.day, tzinfo=DB_TZ),

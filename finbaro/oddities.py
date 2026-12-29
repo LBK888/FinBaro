@@ -10,7 +10,7 @@ import numpy as np
 WEEK = "一二三四五六日"
 SHUFFLES = 2000
 # 拿來比對「前一天」的市場
-DRIVERS = ["^TWII", "^GSPC", "^IXIC", "^SOX", "^VIX", "^N225", "GC=F", "CL=F", "^TNX", "TWD=X", "BTC-USD"]
+DRIVERS = ["^TWII", "^GSPC", "^IXIC", "^SOX", "^VIX", "^N225", "GC=F", "CL=F", "^TNX", "TWD=X", "BTC-USD", "NVDA", "TSM"]
 
 
 def luck(p):

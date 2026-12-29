@@ -1,5 +1,8 @@
-"""歷史收盤與兩個模型的預報。實線是採用的模型與其 80% 區間，虛線是另一個模型。"""
-from PySide6.QtCore import QPointF, QRectF, Qt
+"""走勢圖（折線、日週月 K）與預報，以及財報、異象的小圖。"""
+from datetime import date
+
+import numpy as np
+from PySide6.QtCore import QLineF, QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
 
@@ -19,114 +22,297 @@ def nice_ticks(low, high, count=4):
     return [t for t in ticks if low <= t <= high]
 
 
+def resample(bars, mode) -> list[tuple]:
+    """日 K 合併成週 K 或月 K：[(日期, 開, 高, 低, 收, 量)]，日期取該週或該月最後一個交易日。"""
+    if mode not in ("week", "month"):
+        return bars
+    out, last = [], None
+    for d, o, h, l, c, v in bars:
+        key = d[:7] if mode == "month" else date.fromisoformat(d).isocalendar()[:2]
+        if key == last:
+            p = out[-1]
+            out[-1] = (d, p[1], max(p[2], h), min(p[3], l), c, p[5] + v)
+        else:
+            out.append((d, o, h, l, c, v))
+        last = key
+    return out
+
+
+def average(values, n) -> list:
+    total = np.cumsum([0.0] + list(values))
+    return [None] * min(n - 1, len(values)) + ((total[n:] - total[:-n]) / n).tolist()
+
+
 class ForecastChart(QWidget):
-    LEFT, RIGHT, TOP, BOTTOM = 12, 118, 14, 30
+    """實際價格與預報。滾輪縮放時間範圍，按住拖曳看更早，按兩下還原。"""
+    LEFT, RIGHT, TOP, BOTTOM = 62, 118, 26, 30
+    DEFAULT = dict(day=60, week=60, month=36)
+    MA = ((5, "#E08A1E"), (20, "#2F55D4"), (60, "#8A4FC4"))
 
     def __init__(self):
         super().__init__()
-        self.setMinimumHeight(220)
+        self.setMinimumHeight(260)
         self.setMouseTracking(True)
         self.report, self.index, self.cursor_x = None, 0, None
+        self.daily, self.quote, self.mode = [], None, "line"
+        self.count, self.back, self.drag = None, 0, None
+        self.cache = {}
 
+    # 資料 -------------------------------------------------------------------
     def show_report(self, report, index):
+        if not self.report or self.report["entry"]["symbol"] != report["entry"]["symbol"]:
+            self.count, self.back, self.quote = None, 0, None
+            self.daily = []
         self.report, self.index = report, index
+        if not self.daily:          # 完整日線載入前先用報告附的收盤
+            h = report["history"]
+            self.daily = [(d, c, c, c, c, 0) for d, c in zip(h["dates"], h["closes"])]
+        self.cache = {}
+        self.update()
+
+    def show_bars(self, bars):
+        self.daily, self.cache = [tuple(b) for b in bars], {}
+        self.update()
+
+    def show_quote(self, quote):
+        self.quote, self.cache = quote, {}
+        self.update()
+
+    def set_mode(self, mode):
+        self.mode, self.count, self.back, self.cache = mode, None, 0, {}
+        self.update()
+
+    def bars(self) -> list[tuple]:
+        """目前模式的完整序列。盤中會多一根還沒收盤的。"""
+        if "bars" not in self.cache:
+            rows = [b for b in self.daily if b[0] <= self.report["date"]]
+            if self.mode != "line" and (now := self.today()):
+                rows = rows + [now]
+            self.cache["bars"] = resample(rows, self.mode)
+        return self.cache["bars"]
+
+    def today(self):
+        q = self.quote
+        if q and q["time"][:10] > self.report["date"]:
+            return (q["time"][:10], q["open"], q["high"], q["low"], q["price"], q["volume"])
+
+    @property
+    def visible_count(self):
+        return self.count or (HISTORY[self.index] if self.mode == "line" else self.DEFAULT[self.mode])
+
+    # 操作 -------------------------------------------------------------------
+    def wheelEvent(self, e):
+        if not self.report:
+            return
+        total = len(self.bars())
+        size = self.visible_count * (1 / 1.18 if e.angleDelta().y() > 0 else 1.18)
+        size = max(10, min(total, round(size) + (1 if e.angleDelta().y() < 0 else -1)))
+        self.count = size
+        self.back = max(0, min(self.back, total - size))
+        self.update()
+        e.accept()
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self.drag = (e.position().x(), self.back)
+
+    def mouseReleaseEvent(self, _):
+        self.drag = None
+
+    def mouseDoubleClickEvent(self, _):
+        self.count, self.back = None, 0
         self.update()
 
     def mouseMoveEvent(self, e):
         self.cursor_x = e.position().x()
+        if self.drag and self.report:
+            start, back = self.drag
+            step = max(1.0, (self.width() - self.LEFT - self.RIGHT) / self.visible_count)
+            most = max(0, len(self.bars()) - self.visible_count)
+            self.back = max(0, min(most, round(back + (self.cursor_x - start) / step)))
         self.update()
 
     def leaveEvent(self, _):
         self.cursor_x = None
         self.update()
 
+    # 繪製 -------------------------------------------------------------------
     def paintEvent(self, _):
         if not self.report:
             return
         r, h = self.report, self.report["horizons"][self.index]
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        n = HISTORY[self.index]
-        closes, dates = r["history"]["closes"][-n:], r["history"]["dates"][-n:]
-        last, step, main = closes[-1], h["step"], h["model"]
-        paths = {m: [[last] * 3] + [[last * v for v in q] for q in path[:step]] for m, path in r["paths"].items()}
-        all_dates = dates + r["targets"][:step]
-        values = closes + [v for m, path in paths.items() for q in path for v in (q if m == main else q[1:2])]
+        every, line = self.bars(), self.mode == "line"
+        end = len(every) - self.back
+        begin = max(0, end - self.visible_count)
+        bars, ahead = every[begin:end], self.back == 0       # 往前拖曳時不畫預報
+        last, step, main = r["close"], h["step"] if ahead else 0, h["model"]
+        paths = {m: [[last] * 3] + [[last * v for v in q] for q in path[:step]] for m, path in r["paths"].items()} if ahead else {}
+        now = self.today() if line and ahead else None
+        highs = [b[4] if line else b[2] for b in bars]
+        lows = [b[4] if line else b[3] for b in bars]
+        values = highs + lows + [v for m, path in paths.items() for q in path for v in (q if m == main else q[1:2])]
+        if now:
+            values += [now[4]]
+        averages = []
+        if not line:
+            closes = [b[4] for b in every]
+            for n, color in self.MA:
+                full = self.cache.setdefault(f"ma{n}", average(closes, n))[begin:end]
+                averages.append((n, color, full))
+                values += [v for v in full if v is not None]
         low, high = min(values), max(values)
         pad = (high - low or last * .01) * .08
         low, high = low - pad, high + pad
-        area = QRectF(self.LEFT, self.TOP, self.width() - self.LEFT - self.RIGHT, self.height() - self.TOP - self.BOTTOM)
-        # 短期間的預報段至少占三成寬度，否則一天的預報會擠成一點
-        total = len(all_dates) - 1
-        split = min(1 - step / total, .7)
+        volume = not line and any(b[5] for b in bars)
+        whole = QRectF(self.LEFT, self.TOP, self.width() - self.LEFT - self.RIGHT, self.height() - self.TOP - self.BOTTOM)
+        area = QRectF(whole.x(), whole.y(), whole.width(), whole.height() * (.74 if volume else 1))
+        n = len(bars)
+        # 短期間的預報段至少占四分之一寬度，否則一天的預報會擠成一點
+        split = min(1 - step / (n + step), .75) if ahead else 1
+        slot = area.width() * split / (n if not line else max(n - 1, 1))
+        edge = area.x() + area.width() * split
 
         def x(i):
-            k = len(closes) - 1
-            return area.x() + area.width() * (split * i / k if i <= k else split + (1 - split) * (i - k) / step)
+            if i < n:
+                return area.x() + slot * (i + (0 if line else .5))
+            return edge + (area.right() - edge) * (i - n + 1) / step
 
         def y(v):
             return area.bottom() - (v - low) / (high - low) * area.height()
 
+        self._axes(p, area, whole, x, y, low, high, bars, r["targets"][:step], n, edge if ahead else None)
+        up, down = theme.rise(), theme.fall()
+        if line:
+            for rising, color in ((True, up), (False, down)):
+                pieces = [QLineF(x(i - 1), y(bars[i - 1][4]), x(i), y(bars[i][4])) for i in range(1, n)
+                          if (bars[i][4] >= bars[i - 1][4]) == rising]
+                p.setPen(QPen(QColor(color), 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.drawLines(pieces)
+        else:
+            self._candles(p, bars, x, y, slot, up, down)
+            for _n, color, row in averages:
+                self._curve(p, [(x(i), y(v)) for i, v in enumerate(row) if v is not None], color)
+            if volume:
+                self._volume(p, bars, begin, end, every, x, slot, QRectF(whole.x(), area.bottom() + 10, whole.width(), whole.bottom() - area.bottom() - 10), up, down)
+            self._legend(p, [(f"MA{n}", color) for n, color, row in averages if any(v is not None for v in row)])
+        if ahead:
+            self._forecast(p, area, x, y, edge, n, step, paths, main, h)
+        if now and step:
+            at = QPointF(x(n), y(now[4]))
+            p.setPen(QPen(QColor(theme.CARD), 2))
+            p.setBrush(QColor(up if now[4] >= last else down))
+            p.drawEllipse(at, 6, 6)
+        if self.cursor_x is not None and area.x() <= self.cursor_x <= area.right() and not self.drag:
+            self._readout(p, area, whole, x, y, bars, every, begin, r["targets"][:step], paths.get(main), n)
+
+    def _axes(self, p, area, whole, x, y, low, high, bars, targets, n, edge):
         p.setFont(theme.font(11))
         for t in nice_ticks(low, high):
             p.setPen(QPen(QColor(theme.LINE), 1))
             p.drawLine(QPointF(area.x(), y(t)), QPointF(area.right(), y(t)))
             p.setPen(QColor(theme.MUTED))
-            p.drawText(QRectF(area.x(), y(t) - 15, 80, 14), Qt.AlignmentFlag.AlignLeft, theme.price(t))
-        k = len(closes) - 1
-        p.setPen(QPen(QColor("#C3CDDA"), 1, Qt.PenStyle.DotLine))
-        p.drawLine(QPointF(x(k), area.y()), QPointF(x(k), area.bottom()))
+            p.drawText(QRectF(0, y(t) - 8, self.LEFT - 8, 16), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, theme.price(t))
+        if edge is not None:
+            p.setPen(QPen(QColor("#C3CDDA"), 1, Qt.PenStyle.DotLine))
+            p.drawLine(QPointF(edge, area.y()), QPointF(edge, whole.bottom()))
         p.setPen(QColor(theme.MUTED))
-        year = lambda d: f"{d[:4]}/{theme.short_date(d)}" if d[:4] != dates[-1][:4] else theme.short_date(d)
-        for i, align in ((0, Qt.AlignmentFlag.AlignLeft), (k, Qt.AlignmentFlag.AlignHCenter), (total, Qt.AlignmentFlag.AlignRight)):
-            at = x(i) - {0: 0, k: 50, total: 100}[i]
-            p.drawText(QRectF(at, area.bottom() + 8, 100, 18), align, year(all_dates[i]))
+        long = bars[0][0][:4] != bars[-1][0][:4]
+        name = lambda d: f"{d[:4]}/{theme.short_date(d)}" if long and d[:4] != bars[-1][0][:4] else theme.short_date(d)
+        labels = [(area.x(), Qt.AlignmentFlag.AlignLeft, name(bars[0][0]))]
+        room = x(n - 1) - area.x()
+        for k in range(1, int(room // 150) + 1):        # 中間每隔約 150px 標一個日期
+            i = round((n - 1) * k / (int(room // 150) + 1))
+            labels.append((x(i) - 50, Qt.AlignmentFlag.AlignHCenter, name(bars[i][0])))
+        labels.append((x(n - 1) - 50, Qt.AlignmentFlag.AlignHCenter, name(bars[-1][0])))
+        if targets:
+            labels.append((area.right() - 100, Qt.AlignmentFlag.AlignRight, name(targets[-1])))
+        for at, align, text in labels:
+            p.drawText(QRectF(at, whole.bottom() + 8, 100, 18), align, text)
 
+    @staticmethod
+    def _curve(p, points, color, width=1.4):
+        p.setPen(QPen(QColor(color), width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPolyline(QPolygonF([QPointF(*q) for q in points]))
+
+    @staticmethod
+    def _candles(p, bars, x, y, slot, up, down):
+        body = max(1.0, min(14.0, slot * .7))
+        for i, (_d, o, h, l, c, _v) in enumerate(bars):
+            color = QColor(up if c >= o else down)
+            p.setPen(QPen(color, 1))
+            p.drawLine(QPointF(x(i), y(h)), QPointF(x(i), y(l)))
+            p.fillRect(QRectF(x(i) - body / 2, y(max(o, c)), body, max(1.0, abs(y(o) - y(c)))), color)
+
+    def _volume(self, p, bars, begin, end, every, x, slot, box, up, down):
+        top = max(b[5] for b in bars) or 1
+        body = max(1.0, min(14.0, slot * .7))
+        for i, b in enumerate(bars):
+            color = QColor(up if b[4] >= b[1] else down)
+            color.setAlpha(110)
+            size = b[5] / top * box.height()
+            p.fillRect(QRectF(x(i) - body / 2, box.bottom() - size, body, size), color)
+        volumes = [b[5] for b in every]
+        for n, color in self.MA[:2]:
+            row = self.cache.setdefault(f"va{n}", average(volumes, n))[begin:end]
+            self._curve(p, [(x(i), box.bottom() - min(v / top, 1) * box.height()) for i, v in enumerate(row) if v is not None], color)
+        p.setPen(QColor(theme.MUTED))
+        p.setFont(theme.font(11))
+        p.drawText(QRectF(0, box.y(), self.LEFT - 8, 16), Qt.AlignmentFlag.AlignRight, "成交量")
+
+    def _legend(self, p, names):
+        at = self.LEFT
+        p.setFont(theme.font(11, QFont.Weight.DemiBold))
+        for text, color in names:
+            p.setPen(QColor(color))
+            p.drawText(QPointF(at, 14), text)
+            at += p.fontMetrics().horizontalAdvance(text) + 12
+
+    def _forecast(self, p, area, x, y, edge, n, step, paths, main, h):
+        """採用的策略畫成彩色線與 80% 區間，其他候選是灰線。"""
+        at = lambda i: x(n - 1 + i) if i else edge
         fan = paths[main]
-        band = QPolygonF([QPointF(x(k + i), y(q[2])) for i, q in enumerate(fan)]
-                         + [QPointF(x(k + i), y(q[0])) for i, q in reversed(list(enumerate(fan)))])
         color = QColor(theme.tone(h["change"]) if h["kind"] != "cloud" else theme.MUTED)
         soft = QColor(color)
         soft.setAlpha(34)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(soft)
-        p.drawPolygon(band)
+        p.drawPolygon(QPolygonF([QPointF(at(i), y(q[2])) for i, q in enumerate(fan)]
+                                + [QPointF(at(i), y(q[0])) for i, q in reversed(list(enumerate(fan)))]))
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(QColor(theme.INK), 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-        p.drawPolyline(QPolygonF([QPointF(x(i), y(v)) for i, v in enumerate(closes)]))
-        ends = []
-        for m, path in sorted(paths.items(), key=lambda kv: kv[0] == main):
-            c = color if m == main else QColor(theme.FAINT)
-            p.setPen(QPen(c, 2.6 if m == main else 1.8, Qt.PenStyle.SolidLine if m == main else Qt.PenStyle.DashLine,
-                          Qt.PenCapStyle.RoundCap))
-            p.drawPolyline(QPolygonF([QPointF(x(k + i), y(q[1])) for i, q in enumerate(path)]))
-            p.setPen(QPen(QColor(theme.CARD), 2))
-            p.setBrush(c)
-            p.drawEllipse(QPointF(x(total), y(path[-1][1])), 5, 5)
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            ends.append([y(path[-1][1]), MODEL_NAME[m], path[-1][1], c, m == main])
-        # 終點直接標示模型與價位；太近時上下錯開
-        ends.sort(key=lambda e: e[0])
-        if len(ends) == 2 and ends[1][0] - ends[0][0] < 34:
-            mid = (ends[0][0] + ends[1][0]) / 2
-            ends[0][0], ends[1][0] = mid - 17, mid + 17
-        for at, name, value, c, strong in ends:
-            at = max(area.y() + 14, min(area.bottom() - 14, at))
-            p.setPen(c if strong else QColor(theme.MUTED))
-            p.setFont(theme.font(12, QFont.Weight.DemiBold if strong else QFont.Weight.Normal))
-            p.drawText(QRectF(area.right() + 12, at - 16, self.RIGHT - 14, 32), Qt.AlignmentFlag.AlignVCenter,
-                       f"{name}\n{theme.price(value)}")
-        if self.cursor_x is not None and area.x() <= self.cursor_x <= area.right():
-            self._readout(p, area, x, y, closes, all_dates, fan, k)
+        for m, path in paths.items():
+            if m != main:
+                self._curve(p, [(at(i), y(q[1])) for i, q in enumerate(path)], "#B4BFCC", 1.1)
+        self._curve(p, [(at(i), y(q[1])) for i, q in enumerate(fan)], color, 2.6)
+        finish = y(fan[-1][1])
+        p.setPen(QPen(QColor(theme.CARD), 2))
+        p.setBrush(color)
+        p.drawEllipse(QPointF(at(step), finish), 5, 5)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(color)
+        lines = [MODEL_NAME[main]] + (["＋相關市場"] if main.endswith("+") else []) + [theme.price(fan[-1][1])]
+        half = 9 * len(lines)
+        middle = max(area.y() + half, min(area.bottom() - half, finish))
+        p.setFont(theme.font(12, QFont.Weight.DemiBold))
+        p.drawText(QRectF(area.right() + 12, middle - half, self.RIGHT - 14, 2 * half), Qt.AlignmentFlag.AlignVCenter, "\n".join(lines))
 
-    def _readout(self, p, area, x, y, closes, dates, fan, k):
-        i = min(range(len(dates)), key=lambda j: abs(x(j) - self.cursor_x))
-        value = closes[i] if i <= k else fan[i - k][1]
-        lines = [f"{dates[i].replace('-', '/')}{'' if i <= k else ' 預報'}", theme.price(value)]
-        if i > k:
-            lines.append(f"{theme.price(fan[i - k][0])} – {theme.price(fan[i - k][2])}")
+    def _readout(self, p, area, whole, x, y, bars, every, begin, targets, fan, n):
+        i = min(range(n + len(targets)), key=lambda j: abs(x(j) - self.cursor_x))
+        if i < n:
+            d, o, h, l, c, v = bars[i]
+            before = every[begin + i - 1][4] if begin + i else None
+            change = f"  {theme.percent(c / before - 1)}" if before else ""
+            lines, value = [d.replace("-", "/"), theme.price(c) + change], c
+            if self.mode != "line":
+                lines += [f"開 {theme.price(o)}  高 {theme.price(h)}", f"低 {theme.price(l)}  收 {theme.price(c)}"]
+                lines += [f"量 {theme.amount(v)}"] if v else []
+        else:
+            low, value, high = fan[i - n + 1]
+            lines = [f"{targets[i - n].replace('-', '/')} 預報", theme.price(value), f"{theme.price(low)} – {theme.price(high)}"]
         p.setPen(QPen(QColor(theme.FAINT), 1))
-        p.drawLine(QPointF(x(i), area.y()), QPointF(x(i), area.bottom()))
+        p.drawLine(QPointF(x(i), area.y()), QPointF(x(i), whole.bottom()))
         p.setBrush(QColor(theme.INK))
         p.drawEllipse(QPointF(x(i), y(value)), 3.5, 3.5)
         p.setFont(theme.font(12))
@@ -151,12 +337,6 @@ class QuarterBars(QWidget):
     def show_bars(self, bars, currency):
         self.bars, self.currency = bars, currency
         self.update()
-
-    @staticmethod
-    def amount(v):
-        if v is None:
-            return ""
-        return f"{v / 1e12:,.2f} 兆" if abs(v) >= 1e12 else f"{v / 1e8:,.0f} 億" if abs(v) >= 1e8 else f"{v / 1e4:,.0f} 萬"
 
     def paintEvent(self, _):
         if not self.bars:
@@ -197,7 +377,7 @@ class QuarterBars(QWidget):
                 # 營收標在左、淨利標在右，避免數字相疊
                 box = QRectF(center - slot / 2, zero - size - 17, slot / 2 - 1, 15) if j == 0 else \
                     QRectF(center + 1, zero - size - 17 if v >= 0 else zero + size + 2, slot / 2, 15)
-                p.drawText(box, Qt.AlignmentFlag.AlignRight if j == 0 else Qt.AlignmentFlag.AlignLeft, self.amount(v))
+                p.drawText(box, Qt.AlignmentFlag.AlignRight if j == 0 else Qt.AlignmentFlag.AlignLeft, theme.amount(v))
             p.setPen(QColor(theme.MUTED))
             p.setFont(theme.font(12))
             p.drawText(QRectF(center - slot / 2, self.height() - 20, slot, 18), Qt.AlignmentFlag.AlignCenter, b["label"])
