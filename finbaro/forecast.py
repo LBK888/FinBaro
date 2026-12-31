@@ -1,4 +1,4 @@
-"""預報規則：期間定義、相關市場、近 5 次評分、選策略、換成天氣。純計算，不碰網路與模型。"""
+"""預報規則：期間定義、相關市場、近一年評分、選策略、換成天氣。純計算，不碰網路與模型。"""
 import math
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -13,14 +13,17 @@ BASE_NAME = dict(timesfm="TimesFM", chronos="Chronos-2", lstm="LSTM", rnn="RNN",
 MODEL_NAME = {m: BASE_NAME[m.rstrip("+")] for m in MODELS}
 MODE_NAME = {m: "＋相關市場" if m.endswith("+") else "只看本身" for m in MODELS}
 FULL_NAME = {m: BASE_NAME[m.rstrip("+")] + ("＋相關市場" if m.endswith("+") else "") for m in MODELS}
+MEAN = "mean"                           # 全部策略的平均，由上面各策略算出來，不必另外預報
+MODEL_NAME[MEAN], MODE_NAME[MEAN], FULL_NAME[MEAN] = "全部平均", "各策略平均", "全部策略的平均"
 LONGER = ("3 天", "一週", "一個月", "三個月")
 STEPS = (1, 2, 3, 5, 21, 63)            # 交易日
 STEPS_7D = (1, 2, 3, 7, 30, 90)         # 全年無休的市場用日曆日
 NEW_YORK = ZoneInfo("America/New_York")
 CONTEXT = 512
 MIN_CONTEXT = 64
-TRIALS = 5
-PAST_DAYS, PAST_SPAN = 50, 160          # 走勢圖的過往預測：最近 50 個交易日逐日，更早的每週一次，涵蓋圖上最長的 160 天
+SHORT = 3                               # 前 3 個期間（3 天以內）挑一種策略。更長的，一年裡不重疊的行情太少，分不出高下，用全部平均
+MIN_TRIALS = 60                         # 累積這麼多天的成績才拿來挑策略與顯示
+MIN_PERIODS = 5                         # 互不重疊的行情少於這個段數，成績只是巧合
 PAST_MODELS = 4                         # 策略太少時分不出前 25% 與後 25%
 PARTNERS, CORR_DAYS = 4, 252             # 取前一天相關係數最高的 4 個市場，看最近一年
 # 預期漲跌 ÷ 該期間的正常波動。低於 FLAT 視為持平，高於 STRONG 視為明顯。
@@ -42,24 +45,14 @@ def labels(report, now=None) -> list[str]:
     return [near.get((d - today).days, "週" + "一二三四五六日"[d.weekday()]) for d in days] + list(LONGER)
 
 
-def trial_offsets(step) -> list[int]:
-    """近 5 次預報的起算點（距最新收盤的交易日數）。取互不重疊的期間，避免同一段行情重複計分。"""
-    return [step * k for k in range(1, TRIALS + 1)]
+def past_days(market) -> int:
+    """評分用的起算日數，約一年。"""
+    return 365 if market == "7D" else 250
 
 
-def needed_origins(n_bars, market) -> list[int]:
-    """需要預報的起算位置（索引），含最新一筆。"""
-    offsets = {0} | {o for s in steps_for(market) for o in trial_offsets(s)}
-    return sorted(n_bars - 1 - o for o in offsets if n_bars - o >= MIN_CONTEXT)
-
-
-def past_origins(dates, market) -> list[int]:
-    """走勢圖要畫過往預測所需的起算位置，新到舊。每週取最後一個交易日，過了一天仍是同一批，不必重算。"""
-    n = len(dates)
-    recent = range(n - 2, max(n - 2 - PAST_DAYS, MIN_CONTEXT - 2), -1)
-    first = max(MIN_CONTEXT - 1, n - 1 - PAST_SPAN - steps_for(market)[-1])
-    week = lambda i: date.fromisoformat(dates[i]).isocalendar()[:2]
-    return [*recent, *(i for i in range(min(recent, default=n - 1) - 1, first - 1, -1) if week(i) != week(i + 1))]
+def past_origins(n, market) -> range:
+    """評分與走勢圖的過往預測所需的起算位置，新到舊。每過一天只會多一個。"""
+    return range(n - 2, max(n - 2 - past_days(market), MIN_CONTEXT - 2), -1)
 
 
 def past_lines(closes, dates, forecasts, step) -> list[tuple]:
@@ -123,27 +116,36 @@ def usable(model, n, horizon) -> bool:
     return n >= dict(rnn=horizon + 80, lstm=horizon + 80, esn=horizon + 51).get(model.rstrip("+"), MIN_CONTEXT)
 
 
-def score(closes, dates, forecasts, model, step) -> list[dict]:
-    """新到舊。每次預報記錄方向是否正確、誤差，以及「價格不變」的誤差。"""
-    out = []
-    for off in trial_offsets(step):
-        i = len(closes) - 1 - off
-        path = forecasts.get((model, dates[i])) if i >= 0 else None
-        if path is None or len(path) < step:
-            continue
-        predicted, actual = path[step - 1][1] - 1, closes[i + step] / closes[i] - 1
-        out.append(dict(origin=dates[i], target=dates[i + step], predicted=predicted, actual=actual,
-                        hit=bool(predicted * actual > 0), error=abs(predicted - actual), naive=abs(actual)))
+def score(closes, dates, forecasts, models, step, market, single) -> dict:
+    """近一年照同一套規則做會有什麼成績。每一天都只用當時已經到期的預報挑策略，再記錄它後來的表現；
+    直接看勝出者自己的成績會偏高，因為它正是因為成績好才被挑中的。single 為假時一律用全部平均。"""
+    n = len(closes)
+    days = range(max(0, n - 1 - past_days(market)), n - step)
+    made = np.full((len(models) + 1, len(days)), np.nan)         # 最後一列是全部平均
+    for row, model in enumerate(models):
+        for k, i in enumerate(days):
+            path = forecasts.get((model, dates[i]))
+            if path is not None and len(path) >= step:
+                made[row, k] = path[step - 1][1] - 1
+    known = ~np.isnan(made[:-1])
+    enough = known.sum(0) * 2 >= len(models)                    # 缺太多策略的日子不算平均
+    made[-1, enough] = np.where(known, made[:-1], 0).sum(0)[enough] / known.sum(0)[enough]
+    closes = np.asarray(closes, float)
+    actual = np.array([closes[i + step] / closes[i] - 1 for i in days])
+    error, naive, known = np.abs(made - actual), np.abs(actual), ~np.isnan(made)
+    # 各策略累計到每一天的誤差，除以同樣那些日子猜「價格不變」的誤差
+    count = known.cumsum(1)
+    total, base = np.where(known, error, 0).cumsum(1), np.where(known, naive, 0).cumsum(1)
+    fair = (count >= MIN_TRIALS) & (count * 2 >= count.max(0)) & (base > 0)
+    ratio = np.where(fair, total / np.where(base > 0, base, 1), np.inf)
+    best = np.where(single & fair.any(0), ratio.argmin(0), len(models)) if len(days) else np.array([], int)
+    rows = [(best[k - step], k) for k in range(step, len(days)) if known[best[k - step], k]]
+    out = dict(model=(*models, MEAN)[best[-1]] if len(days) else MEAN, count=len(rows), error=None, naive=None, right=None, skill=None)
+    if len(rows) >= MIN_TRIALS:
+        r, k = np.array(rows).T
+        out |= dict(error=float(error[r, k].mean()), naive=float(naive[k].mean()), right=float((made[r, k] * actual[k] > 0).mean()))
+        out["skill"] = 1 - out["error"] / out["naive"] if out["naive"] else None
     return out
-
-
-def choose(scores: dict) -> str:
-    """方向猜對次數多者勝，同分比平均誤差。都沒有紀錄時用排在最前面的。"""
-    def key(model):
-        s = scores[model]
-        return (-sum(t["hit"] for t in s), float(np.mean([t["error"] for t in s])))
-    ready = [m for m in MODELS if scores.get(m)]
-    return min(ready, key=key) if ready else next(iter(scores))
 
 
 def weather(change, sigma, step) -> tuple[str, float]:
@@ -167,19 +169,19 @@ def build_report(entry, closes, dates, forecasts, tw_holidays=(), currency="", p
     live = {m: forecasts[(m, dates[-1])] for m in MODELS if (m, dates[-1]) in forecasts}
     if not live:
         raise ValueError("沒有最新預報")
+    if len(live) > 1:
+        paths = live | {MEAN: np.mean([live[m] for m in live], 0).tolist()}
+    else:
+        paths = live
     horizons = []
-    for step in steps:
-        trials = {m: score(closes, dates, forecasts, m, step) for m in live}
-        best = choose(trials)
-        change = live[best][step - 1][1] - 1
-        kind, strength = weather(change, sigma, step)
-        same = sum((path[step - 1][1] - 1) * change > 0 for path in live.values())
-        s = trials[best]
-        error, naive = (float(np.mean([t[k] for t in s])) if s else None for k in ("error", "naive"))
-        horizons.append(dict(
-            step=step, target=targets[step - 1].isoformat(), model=best, change=change,
-            low=live[best][step - 1][0] - 1, high=live[best][step - 1][2] - 1, kind=kind, strength=strength,
-            trials=s, hits=sum(t["hit"] for t in s), error=error, naive=naive, agree=same, total=len(live)))
+    for i, step in enumerate(steps):
+        s = score(closes, dates, forecasts, list(live), step, market, i < SHORT)
+        best = s["model"] if s["model"] in paths else next(iter(live))
+        low, middle, high = (v - 1 for v in paths[best][step - 1])
+        kind, strength = weather(middle, sigma, step)
+        same = sum((path[step - 1][1] - 1) * middle > 0 for path in live.values())
+        horizons.append(dict(s, step=step, target=targets[step - 1].isoformat(), model=best, change=middle, low=low, high=high,
+                             kind=kind, strength=strength, agree=same, total=len(live)))
     return dict(entry=entry, date=dates[-1], close=last, change=last / closes[-2] - 1, sigma=sigma,
                 currency=currency, partners=list(partners), history=dict(dates=dates[-160:], closes=[round(c, 6) for c in closes[-160:]]),
-                targets=[t.isoformat() for t in targets], paths=live, horizons=horizons)
+                targets=[t.isoformat() for t in targets], paths=paths, horizons=horizons)

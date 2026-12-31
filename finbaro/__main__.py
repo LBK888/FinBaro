@@ -30,7 +30,7 @@ from .ui.terms import agreed  # noqa: E402
 from .ui.window import MainWindow  # noqa: E402
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
-ABOUT = """每天收盤後，用最多 10 種策略預報走勢。每個期間各自比較它們最近 5 次預報，方向猜對最多的會顯示出來，同分時取誤差較小者。
+ABOUT = """每天收盤後，用最多 10 種策略預報走勢。3 天以內採用近一年誤差最小的策略，一週以上用全部策略的平均，成績都和直接猜「價格不變」比較。
 
 天氣：太陽是上升，雲是持平，雨是下降。程度以該商品平時的波動衡量。
 

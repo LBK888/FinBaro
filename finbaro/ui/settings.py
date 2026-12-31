@@ -365,7 +365,7 @@ class SettingsDialog(QDialog):
             self.model_rows[name] = (button, bar)
             self.show_model(dict(name=name, progress=self.engine.downloading.get(name), error=""))
         self._card(box, "其他演算法", "Kalman、Holt、ESN、RNN、LSTM 內建，不需要下載。TimesFM、Chronos-2 與 LSTM 另有「＋相關市場」模式，"
-                                      "會把前一天相關係數最高的 4 個市場一起當作輸入。每個期間自動採用近 5 次方向最準的策略。")
+                                      "會把前一天相關係數最高的 4 個市場一起當作輸入。3 天以內採用近一年誤差最小的策略，一週以上用全部策略的平均。")
         box.addStretch()
         return page
 

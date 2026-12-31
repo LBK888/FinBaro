@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (QAbstractButton, QApplication, QButtonGroup, QFra
                                QStyledItemDelegate, QVBoxLayout, QWidget)
 
 from ..catalog import KIND_LABEL
-from ..forecast import FULL_NAME, MODE_NAME, MODEL_NAME, labels
+from ..forecast import FULL_NAME, MIN_PERIODS, MIN_TRIALS, MODE_NAME, MODEL_NAME, labels
 from ..quotes import NAMES
 from . import theme
 from .chart import AHEAD, ForecastChart, OddChart, QuarterBars
@@ -176,7 +176,7 @@ class ForecastCard(QAbstractButton):
         self.data = data
         if data:
             self.setAccessibleName(f'{data["label"]} {theme.KIND_NAME[data["kind"]]} {theme.percent(data["change"])}')
-            self.setToolTip(f'{theme.KIND_NAME[data["kind"]]}，採用 {FULL_NAME[data["model"]]}。圓點是它近 {len(data["trials"])} 次預報，實心為方向正確。準確率是 100% 減去平均誤差')
+            self.setToolTip(f'{theme.KIND_NAME[data["kind"]]}，採用{theme.spaced(FULL_NAME[data["model"]])}。{theme.record(data)}。「不變」是直接猜價格不變')
         self.update()
 
     def paintEvent(self, _):
@@ -201,15 +201,14 @@ class ForecastCard(QAbstractButton):
         p.setPen(QColor(theme.tone(d["change"]) if d["kind"] != "cloud" else theme.MUTED))
         p.setFont(font(17, Bold))
         p.drawText(QRectF(box.x(), box.y() + 94, box.width(), 22), center, theme.percent(d["change"]))
-        trials = d["trials"]
-        left = box.center().x() - (len(trials) - 1) * 5.5
-        for i, t in enumerate(reversed(trials)):        # 舊到新，由左到右
-            p.setPen(QPen(QColor(theme.MUTED), 1.3))
-            p.setBrush(QColor(theme.MUTED) if t["hit"] else Qt.BrushStyle.NoBrush)
-            p.drawEllipse(QRectF(left + i * 11 - 3, box.y() + 121, 6, 6))
-        p.setPen(QColor(theme.MUTED))
-        p.setFont(font(11))
-        p.drawText(QRectF(box.x(), box.y() + 130, box.width(), 16), center, f"準確率 {theme.accuracy(d)}")
+        good = theme.verdict(d)
+        p.setPen(QColor(theme.ACCENT if good.endswith("%") else theme.MUTED))
+        p.setFont(font(11, Bold))
+        p.drawText(QRectF(box.x(), box.y() + 117, box.width(), 16), center, good)
+        if d["skill"] is not None:
+            p.setPen(QColor(theme.MUTED))
+            p.setFont(font(11))
+            p.drawText(QRectF(box.x(), box.y() + 132, box.width(), 16), center, f'方向對 {d["right"]:.0%}')
         p.setPen(QColor(theme.INK))
         p.setFont(font(12, Bold))
         p.drawText(QRectF(box.x(), box.y() + 152, box.width(), 16), center, MODEL_NAME[d["model"]])
@@ -357,7 +356,7 @@ class MainWindow(QWidget):
         self.odd_box, odd_page = self._scroll()
         self.pages.addWidget(odd_page)
         self.body.addWidget(content)
-        box.addWidget(label("準確率是 100% 減去近 5 次平均誤差，不代表猜得中漲跌。回測中，方向約只對五成。預報僅供參考，不是投資建議。", 12, theme.MUTED))
+        box.addWidget(label("「不變」是直接猜價格不變。贏不過它的預報沒有參考價值，而且多數都贏不過。預報僅供參考，不是投資建議。", 12, theme.MUTED))
         return page
 
     def _trend_page(self):
@@ -536,20 +535,22 @@ class MainWindow(QWidget):
     def _choose(self, i):
         self.chart.show_report(self.report, i)
         h = self.report["horizons"][i]
-        trials = h["trials"]
-        text = f'{labels(self.report)[i]}採用 {FULL_NAME[h["model"]]}'
-        if trials:
-            text += f'：近 {len(trials)} 次預報，方向對 {h["hits"]} 次，平均誤差 {h["error"] * 100:.1f}%（準確率 {theme.accuracy(h)}）。'
-            if h["error"] >= h["naive"]:
-                text += f'同期直接假設價格不變的誤差是 {h["naive"] * 100:.1f}%，這項預報的參考價值有限。'
+        text = f'{labels(self.report)[i]}採用{theme.spaced(FULL_NAME[h["model"]])}'
+        if h["skill"] is None:
+            text += f'。目前有 {h["count"]} 天的成績，滿 {MIN_TRIALS} 天才會顯示，缺的會在背景補算。'
         else:
-            text += "：歷史資料不足，尚無評分。"
+            better, periods = round(h["skill"] * 100), h["count"] // h["step"]
+            text += (f'：近一年 {h["count"]} 次預測，平均誤差 {h["error"]:.2%}，直接猜「價格不變」是 {h["naive"]:.2%}，'
+                     + (f"準 {better}%" if better > 0 else f"差 {-better}%，參考價值低" if better < 0 else "兩者相當，參考價值低")
+                     + f'。方向對 {h["right"]:.0%}。')
+            if h["step"] > 5:
+                text += f"這段時間只有約 {periods} 段不重疊的行情，" + ("樣本太少，成績可能只是巧合。" if periods < MIN_PERIODS else "成績要保守看待。")
         if h["total"] > 1:
             text += f'{h["total"]} 種策略中有 {h["agree"]} 種同方向。'
         if h["model"].endswith("+") and self.report["partners"]:
             text += f'參考市場：{"、".join(self.report["partners"])}。'
         if h["step"] < AHEAD:
-            text += "空心點是同一策略再往後的預報，不在上述準確率內。"
+            text += "空心點是同一策略再往後的預報，不在上述成績內。"
         self.why.setText(text)
 
     def _buttons(self):
